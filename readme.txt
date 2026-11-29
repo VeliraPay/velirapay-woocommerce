@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 8.1
 WC requires at least: 8.3
 WC tested up to: 11.3
-Stable tag: 0.4.10
+Stable tag: 0.4.11
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -107,6 +107,10 @@ From WordPress.org: WordPress offers each new version on its Plugins and Updates
 By hand. Send the coins back from your wallet and record the refund in the VeliraPay dashboard; the plugin adds a note to the order.
 
 == Changelog ==
+
+= 0.4.11 =
+* The VeliraPay invoice carries the order's billing company, address and VAT number, printed under "Billed to" on the invoice and the customer's receipt. The VAT number comes from the common VAT plugins' order meta, or from the new velirapay_customer_tax_id filter.
+* Billing details VeliraPay refuses are left out and noted on the order rather than stopping the payment.
 
 = 0.4.10 =
 * An order whose first invoice was paid while the plugin could not tell whether it had been created is now completed from that invoice, instead of the customer being asked to pay a second one.

@@ -2,7 +2,7 @@
 
 All notable changes to this plugin are documented here. It follows [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 0.4.11 - 2026-11-29
 
 - The VeliraPay invoice carries the order's billing company, address and VAT number (`customer_business_name`, `customer_address`, `customer_tax_id`), printed under "Billed to" on the invoice and the customer's receipt. The VAT number is read from the order meta of the common VAT plugins (`_billing_vat_number`, `_vat_number`, `vat_number`, `_billing_vat_id`), and the new `velirapay_customer_tax_id` filter can give it from anywhere else. An address goes only with its country. Billing details VeliraPay refuses, such as a VAT number that is not its country's format, are left out and noted on the order rather than stopping the payment. An order without billing details is sent exactly as before.
 
