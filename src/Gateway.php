@@ -50,6 +50,12 @@ final class Gateway extends WC_Payment_Gateway
     private const SECOND_KEY = '-again';
 
     /**
+     * The order meta keys the common VAT plugins keep a customer's VAT number under: WooCommerce EU VAT Number, the older
+     * form of it, Aelia's EU VAT Assistant and Germanized, read in that order.
+     */
+    private const TAX_ID_META_KEYS = ['_billing_vat_number', '_vat_number', 'vat_number', '_billing_vat_id'];
+
+    /**
      * How many seconds the coins on offer are remembered for.
      */
     private const ASSETS_CACHE_SECONDS = 600;
@@ -568,11 +574,24 @@ final class Gateway extends WC_Payment_Gateway
             ...self::returnAddresses($this->get_return_url($order), $order->get_checkout_payment_url()),
         ];
 
-        // Keyed by the invoice it replaces as well as its details, so a replay can never hand back an invoice voided since,
-        // and a retry after a creation whose answer was lost gets that invoice rather than a second one.
-        $key = sprintf('woocommerce-order-%d-%s-%s', $order->get_id(), $order->get_order_key(), substr(sha1($replaced."\n".(string) wp_json_encode($params)), 0, 16));
+        $billing = self::billingDetails($order);
 
-        $invoice = $this->createInvoice($client, $params, $key);
+        try {
+            $invoice = $this->createInvoice($client, [...$params, ...$billing], self::idempotencyKey($order, $replaced, [...$params, ...$billing]));
+        } catch (ApiException $exception) {
+            if ($billing === [] || ! self::refusesOnlyBillingDetails($exception)) {
+                throw $exception;
+            }
+
+            // Billing details only go on the invoice and the receipt, so ones VeliraPay will not take never stop the payment.
+            $order->add_order_note(sprintf(
+                /* translators: %s: what VeliraPay said about the billing details */
+                __('VeliraPay did not take the billing details, so the invoice was made without them: %s', 'velirapay-for-woocommerce'),
+                $exception->getMessage(),
+            ));
+
+            $invoice = $this->createInvoice($client, $params, self::idempotencyKey($order, $replaced, $params));
+        }
 
         WooCommerceOrder::rememberInvoice($order, $invoice, $this->mode());
 
@@ -589,6 +608,80 @@ final class Gateway extends WC_Payment_Gateway
         }
 
         return $invoice;
+    }
+
+    /**
+     * Get the idempotency key of an order's invoice: keyed by the invoice it replaces as well as its details, so a replay can
+     * never hand back an invoice voided since, and a retry after a creation whose answer was lost gets that invoice rather than a second one.
+     *
+     * @param  array<string, mixed>  $params
+     */
+    private static function idempotencyKey(WC_Order $order, string $replaced, array $params): string
+    {
+        return sprintf('woocommerce-order-%d-%s-%s', $order->get_id(), $order->get_order_key(), substr(sha1($replaced."\n".(string) wp_json_encode($params)), 0, 16));
+    }
+
+    /**
+     * Get the order's billing details as VeliraPay's invoice takes them: the company, the billing address when it names a
+     * country, and the customer's VAT number where a VAT plugin keeps one, each cut to the length VeliraPay allows.
+     *
+     * @return array{customer_business_name?: string, customer_tax_id?: string, customer_address?: array<string, string>}
+     */
+    private static function billingDetails(WC_Order $order): array
+    {
+        $text = static fn (mixed $value, int $length): string => mb_substr(trim(is_scalar($value) ? (string) $value : ''), 0, $length);
+        $country = strtoupper($text($order->get_billing_country(), 2));
+
+        $address = $country === '' ? [] : array_filter([
+            'line1' => $text($order->get_billing_address_1(), 255),
+            'line2' => $text($order->get_billing_address_2(), 255),
+            'city' => $text($order->get_billing_city(), 120),
+            'postal_code' => $text($order->get_billing_postcode(), 20),
+            'state' => $text($order->get_billing_state(), 120),
+            'country' => $country,
+        ], static fn (string $part): bool => $part !== '');
+
+        $taxId = '';
+
+        foreach (self::TAX_ID_META_KEYS as $key) {
+            $taxId = $text($order->get_meta($key), 64);
+
+            if ($taxId !== '') {
+                break;
+            }
+        }
+
+        /**
+         * Filters the customer's VAT number or tax ID sent with the order's VeliraPay invoice, for a store that keeps it elsewhere.
+         *
+         * @param  string  $taxId  The value found under a known VAT plugin's meta key, or an empty string.
+         * @param  WC_Order  $order  The order being paid.
+         */
+        $taxId = $text(apply_filters('velirapay_customer_tax_id', $taxId, $order), 64);
+
+        return array_filter([
+            'customer_business_name' => $text($order->get_billing_company(), 255),
+            'customer_tax_id' => $taxId,
+            'customer_address' => $address,
+        ], static fn (string|array $value): bool => $value !== '' && $value !== []);
+    }
+
+    /**
+     * Determine if VeliraPay refused the invoice for its billing details alone, which it can then be made without.
+     */
+    private static function refusesOnlyBillingDetails(ApiException $exception): bool
+    {
+        if ($exception->status !== 422 || $exception->errors === []) {
+            return false;
+        }
+
+        foreach (array_keys($exception->errors) as $field) {
+            if (! in_array($field, ['customer_business_name', 'customer_tax_id', 'customer_address'], true) && ! str_starts_with($field, 'customer_address.')) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

@@ -66,6 +66,10 @@ Yes. VeliraPay takes no payment under the currency's lowest price, about half a 
 
 Every coin your VeliraPay account takes, which needs a payout address for its network under Payment settings in the dashboard. USDT and USDC on Ethereum start at 10 of the token, so a smaller order simply does not offer them. See https://velirapay.com/docs/assets for the list.
 
+= Does the invoice carry the customer's billing address and VAT number? =
+
+Yes. The order's billing company, address and VAT number go on the VeliraPay invoice and are printed under "Billed to" on it and on the customer's receipt. The VAT number is read from the order meta the common VAT plugins use (`_billing_vat_number`, `_vat_number`, `vat_number`, `_billing_vat_id`); a store that keeps it elsewhere can give it with the `velirapay_customer_tax_id` filter, which receives the value found and the order. VeliraPay checks a European VAT number against its country's format; if it refuses the billing details, the invoice is made without them and the order keeps a note, so the payment still goes ahead. VeliraPay does not add VAT to the price: the order total is what the customer pays.
+
 = What happens to the order while the customer pays? =
 
 It stays "Pending payment" with the invoice's number and link in its notes. When a payment is seen on chain it goes "On hold", and when the payment confirms it goes "Processing" or "Completed", as any paid order would. If the customer never pays, it stays pending; WooCommerce's "Hold stock" setting cancels pending orders after the minutes you set, which also voids the invoice. An order whose invoice is being paid, with a coin picked and its rate still locked, a payment confirming or a short payment, is not cancelled by that timer.

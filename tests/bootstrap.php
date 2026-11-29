@@ -160,6 +160,73 @@ if (! class_exists('WC_Order')) {
             $this->billingEmail = $email;
         }
 
+        /**
+         * The billing company and address, by WooCommerce's field names without the billing_ prefix.
+         *
+         * @var array<string, string>
+         */
+        private array $billing = [];
+
+        public function set_billing_company(string $value): void
+        {
+            $this->billing['company'] = $value;
+        }
+
+        public function set_billing_address_1(string $value): void
+        {
+            $this->billing['address_1'] = $value;
+        }
+
+        public function set_billing_city(string $value): void
+        {
+            $this->billing['city'] = $value;
+        }
+
+        public function set_billing_postcode(string $value): void
+        {
+            $this->billing['postcode'] = $value;
+        }
+
+        public function set_billing_country(string $value): void
+        {
+            $this->billing['country'] = $value;
+        }
+
+        public function get_billing_company(): string
+        {
+            return $this->billing['company'] ?? '';
+        }
+
+        public function get_billing_address_1(): string
+        {
+            return $this->billing['address_1'] ?? '';
+        }
+
+        public function get_billing_address_2(): string
+        {
+            return $this->billing['address_2'] ?? '';
+        }
+
+        public function get_billing_city(): string
+        {
+            return $this->billing['city'] ?? '';
+        }
+
+        public function get_billing_postcode(): string
+        {
+            return $this->billing['postcode'] ?? '';
+        }
+
+        public function get_billing_state(): string
+        {
+            return $this->billing['state'] ?? '';
+        }
+
+        public function get_billing_country(): string
+        {
+            return $this->billing['country'] ?? '';
+        }
+
         public function get_customer_id(): int
         {
             return $this->customerId;
@@ -522,6 +589,16 @@ function wc_get_orders(array $args): array
     $result = ($args['return'] ?? null) === 'ids' ? array_keys($orders) : array_values($orders);
 
     return ($args['limit'] ?? -1) === -1 ? $result : array_slice($result, 0, $args['limit']);
+}
+
+/**
+ * Pass a value through the filter a test set under $GLOBALS['velirapay_test_filters'][$hook], or leave it as it is.
+ */
+function apply_filters(string $hook, mixed $value, mixed ...$args): mixed
+{
+    $filter = $GLOBALS['velirapay_test_filters'][$hook] ?? null;
+
+    return $filter instanceof Closure ? $filter($value, ...$args) : $value;
 }
 
 function WC(): object

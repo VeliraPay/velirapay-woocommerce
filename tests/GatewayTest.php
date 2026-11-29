@@ -350,6 +350,96 @@ final class GatewayTest extends TestCase
         $this->assertSame(['The crypto payment could not be started. Please try again or choose another payment method.'], array_column(wc_get_notices('error'), 'notice'));
     }
 
+    public function test_the_invoice_carries_the_orders_billing_company_address_and_vat_number(): void
+    {
+        $order = new WC_Order(1042);
+        $order->set_billing_company(' Acme GmbH ');
+        $order->set_billing_address_1('Unter den Linden 1');
+        $order->set_billing_city('Berlin');
+        $order->set_billing_postcode('10117');
+        $order->set_billing_country('de');
+        $order->update_meta_data('_billing_vat_number', 'DE123456789');
+
+        $body = $this->createdInvoiceBody($order);
+
+        $this->assertSame('Acme GmbH', $body['customer_business_name']);
+        $this->assertSame('DE123456789', $body['customer_tax_id']);
+        $this->assertSame(['line1' => 'Unter den Linden 1', 'city' => 'Berlin', 'postal_code' => '10117', 'country' => 'DE'], $body['customer_address']);
+    }
+
+    public function test_an_address_without_a_country_is_left_out_and_a_filter_can_give_the_vat_number(): void
+    {
+        $order = new WC_Order(1042);
+        $order->set_billing_address_1('Unter den Linden 1');
+        $order->set_billing_city('Berlin');
+        $GLOBALS['velirapay_test_filters'] = [
+            'velirapay_customer_tax_id' => static fn (string $taxId, WC_Order $paid): string => $paid->get_id() === 1042 ? 'ATU12345678' : $taxId,
+        ];
+
+        $body = $this->createdInvoiceBody($order);
+
+        $this->assertArrayNotHasKey('customer_address', $body);
+        $this->assertArrayNotHasKey('customer_business_name', $body);
+        $this->assertSame('ATU12345678', $body['customer_tax_id']);
+    }
+
+    public function test_billing_details_velirapay_refuses_are_left_out_rather_than_failing_checkout(): void
+    {
+        $order = new WC_Order(1042);
+        $order->set_billing_company('Acme GmbH');
+        $order->set_billing_postcode('1011');
+        $order->set_billing_country('DE');
+        $order->update_meta_data('_billing_vat_number', '12/345/67890');
+        $GLOBALS['velirapay_test_orders'] = [1042 => $order];
+        $sent = [];
+        $GLOBALS['velirapay_test_http'] = static function (string $url, array $args) use (&$sent): array {
+            $request = self::sentRequest($args);
+            $sent[] = $request;
+
+            return array_key_exists('customer_tax_id', $request['body'])
+                ? ['status' => 422, 'body' => (string) json_encode(['message' => 'This is not a VAT number used in Germany.', 'errors' => ['customer_tax_id' => ['This is not a VAT number used in Germany.'], 'customer_address.postal_code' => ['This is not a postal code used in Germany.']]])]
+                : ['status' => 201, 'body' => self::invoiceJson('newinvoice34', 'open', '49.90')];
+        };
+
+        $this->assertSame(['result' => 'success', 'redirect' => 'https://velirapay.com/i/newinvoice34'], $this->gateway()->process_payment(1042));
+        $this->assertCount(2, $sent);
+        $this->assertArrayNotHasKey('customer_business_name', $sent[1]['body']);
+        $this->assertArrayNotHasKey('customer_address', $sent[1]['body']);
+        $this->assertNotSame($sent[0]['key'], $sent[1]['key']);
+        $this->assertContains('VeliraPay did not take the billing details, so the invoice was made without them: This is not a VAT number used in Germany.', array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
+    }
+
+    public function test_an_order_without_billing_details_keeps_the_idempotency_key_it_had(): void
+    {
+        $GLOBALS['velirapay_test_orders'] = [1042 => new WC_Order(1042)];
+        $sent = ['body' => [], 'key' => null];
+        $GLOBALS['velirapay_test_http'] = static function (string $url, array $args) use (&$sent): array {
+            $sent = self::sentRequest($args);
+
+            return ['status' => 201, 'body' => self::invoiceJson('newinvoice34', 'open', '49.90')];
+        };
+
+        $this->gateway()->process_payment(1042);
+
+        // The key of 0.4.10: the order's details alone, so a retry across the update finds the invoice it made.
+        $this->assertSame('woocommerce-order-1042-wc_order_example-'.substr(sha1("\n".(string) wp_json_encode($sent['body'])), 0, 16), $sent['key']);
+    }
+
+    /**
+     * Read the body and idempotency key of a request the HTTP double was given.
+     *
+     * @param  array<array-key, mixed>  $args
+     * @return array{body: array<array-key, mixed>, key: string|null}
+     */
+    private static function sentRequest(array $args): array
+    {
+        $body = is_string($args['body'] ?? null) ? json_decode($args['body'], true) : null;
+        $headers = is_array($args['headers'] ?? null) ? $args['headers'] : [];
+        $key = $headers['Idempotency-Key'] ?? null;
+
+        return ['body' => is_array($body) ? $body : [], 'key' => is_string($key) ? $key : null];
+    }
+
     public function test_a_name_only_order_creates_an_invoice_without_requesting_email(): void
     {
         $order = new WC_Order(1042);
@@ -710,6 +800,7 @@ final class GatewayTest extends TestCase
             $GLOBALS['velirapay_test_users'],
             $GLOBALS['velirapay_test_home'],
             $GLOBALS['velirapay_test_settings_errors'],
+            $GLOBALS['velirapay_test_filters'],
         );
 
         parent::tearDown();
