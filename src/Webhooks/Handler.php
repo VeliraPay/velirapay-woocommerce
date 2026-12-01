@@ -6,6 +6,7 @@ namespace VeliraPay\WooCommerce\Webhooks;
 
 use Closure;
 use VeliraPay\WooCommerce\Api\Payload;
+use VeliraPay\WooCommerce\Orders\Order;
 use VeliraPay\WooCommerce\Orders\OrderRepository;
 use VeliraPay\WooCommerce\Orders\StatusSync;
 
@@ -24,9 +25,9 @@ final class Handler
     /**
      * Create a new handler.
      *
-     * @param  string  $mode  The mode the gateway works in, "live" or "test"; deliveries of the other mode are ignored.
+     * @param  string  $mode  The mode the gateway works in, "live" or "test". A delivery is applied in the mode its order's invoice was made in, a live one whatever the gateway's mode and a test one only while the gateway is in test mode; for an order made before its mode was kept, only in the gateway's mode.
      * @param  array{live: list<string>, test: list<string>}  $secrets  The endpoint secrets deliveries of each mode may be signed with.
-     * @param  (Closure(string): (array<array-key, mixed>|null))|null  $currentInvoice  Reads an invoice as VeliraPay has it now, or null when it cannot be read; without one, no invoice can be read.
+     * @param  (Closure(string, string): (array<array-key, mixed>|null))|null  $currentInvoice  Reads an invoice, given its code and mode, as VeliraPay has it now, or null when it cannot be read; without one, no invoice can be read.
      */
     public function __construct(
         private OrderRepository $orders,
@@ -74,12 +75,8 @@ final class Handler
         // A test secret says nothing about a live order, whoever holds it, so the delivery's mode has to be the one its secret is for.
         $mode = $delivery['mode'] ?? null;
 
-        if (! in_array($mode, $signedFor, true)) {
+        if (! is_string($mode) || ! in_array($mode, $signedFor, true)) {
             return self::answer(400, 'The delivery was signed with the webhook secret of the other mode.');
-        }
-
-        if ($mode !== $this->mode) {
-            return self::answer(200, sprintf('Ignored: the gateway is in %s mode.', $this->mode));
         }
 
         $data = is_array($delivery['data'] ?? null) ? $delivery['data'] : [];
@@ -108,8 +105,22 @@ final class Handler
             return self::answer(200, sprintf('Ignored: no order in this store uses invoice %s.', $code));
         }
 
+        // An invoice's code is unique across both modes, so VeliraPay never sends a delivery of the other mode about it.
+        if ($order->invoiceMode() !== '' && $order->invoiceMode() !== $mode) {
+            return self::answer(200, sprintf('Ignored: invoice %s was made in %s mode.', $code, $order->invoiceMode()));
+        }
+
         $eventId = $delivery['event_id'] ?? $delivery['id'] ?? null;
         $eventId = is_string($eventId) && $eventId !== '' ? $eventId : null;
+
+        // A live order is settled whatever mode the gateway was switched to since, a test one only while it is in test mode, and one made before its mode was kept only in the gateway's mode.
+        if ($mode !== $this->mode && ($order->invoiceMode() === '' || $mode === 'test')) {
+            if ($order->invoiceMode() !== '' && $event === 'invoice.paid' && ! $superseded && ! $order->isPaid() && ($eventId === null || ! $order->hasHandledEvent($eventId))) {
+                $this->noteTestPaymentInLiveMode($order, $code);
+            }
+
+            return self::answer(200, sprintf('Ignored: the gateway is in %s mode.', $this->mode));
+        }
 
         if ($eventId !== null && $order->hasHandledEvent($eventId)) {
             return self::answer(200, 'Already handled.');
@@ -119,7 +130,7 @@ final class Handler
         // full one, so the invoice of an order it could complete is read as it is now. While it cannot be read the order is left as it is and the delivery
         // refused, so VeliraPay sends it again later rather than the order being fulfilled on a guess.
         if ($event === 'invoice.paid' && ! $superseded && ! self::saysHowItWasPaid($data['invoice'] ?? null)) {
-            $current = $this->currentInvoice === null ? null : ($this->currentInvoice)($code);
+            $current = $this->currentInvoice === null ? null : ($this->currentInvoice)($code, $mode);
 
             if ($current === null || ($current['status'] ?? null) !== 'paid') {
                 return self::answer(503, sprintf('Invoice %s could not be read to see how it was paid. Send the delivery again later.', $code));
@@ -139,6 +150,26 @@ final class Handler
         }
 
         return self::answer(200, sprintf($superseded ? 'Handled %s for invoice %s, which the order has replaced.' : 'Handled %s for invoice %s.', $event, $code));
+    }
+
+    /**
+     * Note once that a test order's invoice was paid after the gateway went back to live mode, which never fulfils it.
+     * The event itself is not remembered, so the delivery is still applied if it is sent again once the gateway is in test mode.
+     */
+    private function noteTestPaymentInLiveMode(Order $order, string $code): void
+    {
+        $marker = 'test-paid-in-live-mode:'.$code;
+
+        if ($order->hasHandledEvent($marker)) {
+            return;
+        }
+
+        $order->addNote(sprintf(
+            /* translators: %s: invoice code */
+            __('VeliraPay reports that test invoice %s was paid, but the store is in live mode now, so this order was not marked paid.', 'velirapay-for-woocommerce'),
+            $code,
+        ));
+        $order->rememberEvent($marker);
     }
 
     /**

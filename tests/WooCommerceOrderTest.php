@@ -48,6 +48,30 @@ final class WooCommerceOrderTest extends TestCase
         $this->assertCount(1, wc_get_order_notes(['order_id' => 1042]));
     }
 
+    public function test_a_kept_request_for_an_invoice_reads_back_byte_for_byte(): void
+    {
+        $order = new WC_Order(1042);
+        $body = '{"customer_business_name":"Acme \"Back\\\\slash\" GmbH","memo":"Ordre n°1042 à Café"}';
+
+        $started = WooCommerceOrder::startInvoiceAttempt($order, 'test', 'oldinvoice12', $body);
+
+        $this->assertSame($started, WooCommerceOrder::invoiceAttemptOf($order));
+        $this->assertSame($body, $started['body']);
+        $this->assertSame('woocommerce-order-1042-wc_order_example-1', $started['key']);
+    }
+
+    /**
+     * @param  array<array-key, mixed>|string  $kept
+     */
+    #[DataProvider('malformedRequests')]
+    public function test_a_malformed_request_for_an_invoice_is_not_read_back(array|string $kept): void
+    {
+        $order = new WC_Order(1042);
+        $order->update_meta_data(WooCommerceOrder::INVOICE_ATTEMPT_META, $kept);
+
+        $this->assertNull(WooCommerceOrder::invoiceAttemptOf($order));
+    }
+
     /**
      * Remove the store double after each order.
      */
@@ -68,5 +92,25 @@ final class WooCommerceOrderTest extends TestCase
         yield 'refunded' => ['refunded', false];
         yield 'cancelled after payment' => ['cancelled', true];
         yield 'custom fulfilment status' => ['shipped', true];
+    }
+
+    /**
+     * Requests for an invoice kept in a shape the plugin never writes, which are not sent again under any key.
+     *
+     * @return iterable<string, array{array<array-key, mixed>|string}>
+     */
+    public static function malformedRequests(): iterable
+    {
+        $kept = ['key' => 'woocommerce-order-1042-wc_order_example-1', 'mode' => 'live', 'time' => 1764590400, 'sent' => 1764590400, 'replaced' => '', 'body' => bin2hex('{"amount":"49.90"}')];
+
+        yield 'not a list of fields' => ['woocommerce-order-1042-wc_order_example-1'];
+        yield 'no key' => [array_diff_key($kept, ['key' => true])];
+        yield 'an empty key' => [[...$kept, 'key' => '']];
+        yield 'an unknown mode' => [[...$kept, 'mode' => 'staging']];
+        yield 'a time that is not a number' => [[...$kept, 'time' => 'yesterday']];
+        yield 'no last send' => [array_diff_key($kept, ['sent' => true])];
+        yield 'no replaced invoice' => [array_diff_key($kept, ['replaced' => true])];
+        yield 'a body that is not hex' => [[...$kept, 'body' => '{"amount":"49.90"}']];
+        yield 'a body of an odd length' => [[...$kept, 'body' => substr($kept['body'], 1)]];
     }
 }

@@ -55,6 +55,18 @@ final class Plugin
     private const VOID_RETRY_MINUTES = [1, 5, 15, 60];
 
     /**
+     * The WP-Cron hook that applies the paid invoice a cancelled order's void found, given the order ID, once the
+     * cancellation is through.
+     */
+    public const SETTLE_HOOK = 'velirapay_settle_paid_order';
+
+    /**
+     * The WP-Cron hook that looks up the invoices a request whose answer never came back made for a cancelled, trashed or
+     * deleted order, and voids them, given the order ID and the try.
+     */
+    public const UNANSWERED_HOOK = 'velirapay_void_unanswered_invoice';
+
+    /**
      * The order action that polls one order from its edit screen.
      */
     public const CHECK_STATUS_ACTION = 'velirapay_check_status';
@@ -141,9 +153,12 @@ final class Plugin
         add_action('woocommerce_api_'.Gateway::ID, [self::class, 'receiveWebhook']);
         add_action('woocommerce_order_status_cancelled', [self::class, 'voidInvoiceOfCancelledOrder'], 10, 2);
         add_action(self::VOID_HOOK, [self::class, 'retryVoid'], 10, 4);
+        add_action(self::SETTLE_HOOK, [self::class, 'settlePaidOrder']);
+        add_action(self::UNANSWERED_HOOK, [self::class, 'voidUnansweredInvoice'], 10, 2);
         add_action('woocommerce_before_trash_order', [self::class, 'voidInvoiceOfRemovedOrder'], 10, 2);
         add_action('woocommerce_before_delete_order', [self::class, 'voidInvoiceOfRemovedOrder'], 10, 2);
         add_action('wp_trash_post', [self::class, 'voidInvoiceOfTrashedPost']);
+        add_action('woocommerce_privacy_before_remove_order_personal_data', [self::class, 'removePersonalData']);
         add_filter('woocommerce_cancel_unpaid_order', [self::class, 'keepOrderBeingPaid'], 10, 2);
         add_filter('woocommerce_order_actions', [self::class, 'addOrderAction'], 10, 2);
         add_action('woocommerce_order_action_'.self::CHECK_STATUS_ACTION, [self::class, 'checkStatus']);
@@ -178,6 +193,18 @@ final class Plugin
     }
 
     /**
+     * Forget an order's request for an invoice whose answer never came back when WooCommerce removes the order's personal
+     * data, on an erasure request or under its retention settings, since the request carries the customer's name, email
+     * and billing details.
+     */
+    public static function removePersonalData(mixed $order): void
+    {
+        if ($order instanceof WC_Order) {
+            WooCommerceOrder::forgetInvoiceAttempt($order);
+        }
+    }
+
+    /**
      * Stop polling when the plugin is deactivated.
      */
     public static function deactivate(): void
@@ -186,6 +213,8 @@ final class Plugin
         wp_clear_scheduled_hook(self::SYNC_BATCH_HOOK);
         // Each of these carries its own arguments, which wp_clear_scheduled_hook() would have to name.
         wp_unschedule_hook(self::VOID_HOOK);
+        wp_unschedule_hook(self::SETTLE_HOOK);
+        wp_unschedule_hook(self::UNANSWERED_HOOK);
         delete_option(self::SYNC_QUEUE_OPTION);
     }
 
@@ -222,22 +251,8 @@ final class Plugin
      */
     public static function receiveWebhook(): void
     {
-        $gateway = self::gateway();
         $payload = (string) file_get_contents('php://input');
-
-        $client = $gateway->client();
-
-        // Asked only for a delivery stored before VeliraPay said how a charge became paid; unreachable, or with no key to ask with, the delivery is refused and sent again.
-        $currentInvoice = $client === null ? null : static function (string $code) use ($client): ?array {
-            try {
-                return $client->retrieveInvoice($code);
-            } catch (ApiException) {
-                return null;
-            }
-        };
-
-        $handler = new Handler(new WooCommerceOrders, new StatusSync, $gateway->mode(), $gateway->webhookSecrets(), $currentInvoice);
-        $response = $handler->handle($payload, self::signatureHeader());
+        $response = self::webhookHandler()->handle($payload, self::signatureHeader());
 
         if ($response['status'] >= 400) {
             wc_get_logger()->warning(sprintf('Webhook answered with HTTP %d: %s', $response['status'], $response['body']), ['source' => self::LOG_SOURCE]);
@@ -247,6 +262,27 @@ final class Plugin
         header('Content-Type: text/plain; charset=utf-8');
         echo esc_html($response['body']);
         exit;
+    }
+
+    /**
+     * Get the handler webhook deliveries are answered by, with the gateway's current settings.
+     */
+    public static function webhookHandler(): Handler
+    {
+        $gateway = self::gateway();
+
+        // Asked only for a delivery stored before VeliraPay said how a charge became paid, with the key of the delivery's mode; unreachable, or with no key to ask with, the delivery is refused and sent again.
+        $currentInvoice = static function (string $code, string $mode) use ($gateway): ?array {
+            $client = $gateway->clientOf($mode);
+
+            try {
+                return $client?->retrieveInvoice($code);
+            } catch (ApiException) {
+                return null;
+            }
+        };
+
+        return new Handler(new WooCommerceOrders, new StatusSync, $gateway->mode(), $gateway->webhookSecrets(), $currentInvoice);
     }
 
     /**
@@ -261,7 +297,8 @@ final class Plugin
     }
 
     /**
-     * Void the invoice of an order that was cancelled, so the customer cannot pay it any more.
+     * Void the invoice of an order that was cancelled, so the customer cannot pay it any more; those a request whose answer
+     * never came back may have made are looked up and voided from WP-Cron.
      */
     public static function voidInvoiceOfCancelledOrder(int $orderId, mixed $order = null): void
     {
@@ -275,6 +312,8 @@ final class Plugin
 
         if ($code !== '') {
             self::voidInvoice($order->get_id(), $code, $order, 1, WooCommerceOrder::invoiceModeOf($order));
+        } elseif (WooCommerceOrder::invoiceAttemptOf($order) !== null) {
+            wp_schedule_single_event(time(), self::UNANSWERED_HOOK, [$order->get_id(), 1]);
         }
     }
 
@@ -296,6 +335,67 @@ final class Plugin
         // WordPress schedules the same event once, so an order both of its trash hooks see is voided once.
         if ($code !== '') {
             wp_schedule_single_event(time(), self::VOID_HOOK, self::voidArguments($order->get_id(), $code, 1, WooCommerceOrder::invoiceModeOf($order)));
+        } elseif (WooCommerceOrder::invoiceAttemptOf($order) !== null) {
+            wp_schedule_single_event(time(), self::UNANSWERED_HOOK, [$order->get_id(), 1]);
+        }
+    }
+
+    /**
+     * Look up, from WP-Cron, the invoices a request whose answer never came back made for an order since cancelled or
+     * trashed, without sending the request again, and void each while the order is still cancelled or in the trash; a
+     * paid one is applied to the order as a cancelled order's paid invoice is. The look waits until an hour after the
+     * request was last sent, when it can no longer be running, is tried again like a void when VeliraPay could not be
+     * reached, was busy or failed, and is noted on the order when it cannot be told; a deleted order can no longer be
+     * asked about, which is logged.
+     */
+    public static function voidUnansweredInvoice(mixed $orderId, mixed $try = 1): void
+    {
+        $order = is_int($orderId) ? wc_get_order($orderId) : false;
+        $try = is_int($try) ? $try : 1;
+
+        if (! $order instanceof WC_Order) {
+            wc_get_logger()->warning(sprintf('Order #%s was deleted before VeliraPay could be asked whether a request whose answer never came back made an invoice for it. Check its open invoices in the VeliraPay dashboard.', is_scalar($orderId) ? (string) $orderId : ''), ['source' => self::LOG_SOURCE]);
+
+            return;
+        }
+
+        $attempt = WooCommerceOrder::invoiceAttemptOf($order);
+
+        if ($attempt === null || ! $order->has_status(['cancelled', 'trash']) || WooCommerceOrder::invoiceCodeOf($order) !== '') {
+            return;
+        }
+
+        $due = Gateway::unansweredLookupDue($attempt);
+
+        if ($due > time()) {
+            wp_schedule_single_event($due, self::UNANSWERED_HOOK, [$order->get_id(), $try]);
+
+            return;
+        }
+
+        try {
+            $invoices = self::gateway()->unansweredInvoices($order);
+        } catch (ApiException $exception) {
+            $delay = self::VOID_RETRY_MINUTES[$try - 1] ?? null;
+
+            if (self::isTemporary($exception) && $delay !== null) {
+                wp_schedule_single_event(time() + $delay * MINUTE_IN_SECONDS, self::UNANSWERED_HOOK, [$order->get_id(), $try + 1]);
+
+                return;
+            }
+
+            $order->add_order_note(sprintf(
+                /* translators: %s: error message */
+                __('The invoice a request whose answer never came back may have made for this order could not be looked up, so it was not voided: %s', 'velirapay-for-woocommerce'),
+                $exception->getMessage(),
+            ));
+
+            return;
+        }
+
+        // A paid one, now the order's own, is refused and applied as a cancelled order's paid invoice is.
+        foreach ($invoices as $invoice) {
+            self::voidInvoice($order->get_id(), $invoice['id'], $order, 1, $attempt['mode']);
         }
     }
 
@@ -311,7 +411,8 @@ final class Plugin
 
     /**
      * Try again to void an invoice VeliraPay could not be reached to void, from WP-Cron, while its order is still
-     * cancelled, or trashed, and still names it; an order deleted since can no longer be asked, so its invoice is voided.
+     * cancelled, or trashed, and still names it, as its own or as one it set aside; an order deleted since can no longer
+     * be asked, so its invoice is voided.
      */
     public static function retryVoid(mixed $orderId, mixed $code, mixed $attempt, mixed $mode = ''): void
     {
@@ -321,7 +422,7 @@ final class Plugin
 
         $order = wc_get_order($orderId);
 
-        if ($order instanceof WC_Order && (! $order->has_status(['cancelled', 'trash']) || WooCommerceOrder::invoiceCodeOf($order) !== $code)) {
+        if ($order instanceof WC_Order && (! $order->has_status(['cancelled', 'trash']) || ! in_array($code, [WooCommerceOrder::invoiceCodeOf($order), ...WooCommerceOrder::supersededInvoiceCodesOf($order)], true))) {
             return;
         }
 
@@ -329,10 +430,32 @@ final class Plugin
     }
 
     /**
+     * Apply the invoice of a cancelled order whose void found it paid, from WP-Cron, so the order is brought back after
+     * its cancellation has run every listener rather than from inside it. The invoice is read again as it is now.
+     */
+    public static function settlePaidOrder(mixed $orderId): void
+    {
+        $order = is_int($orderId) ? wc_get_order($orderId) : false;
+
+        if (! $order instanceof WC_Order || $order->get_payment_method() !== Gateway::ID || WooCommerceOrder::invoiceCodeOf($order) === '') {
+            return;
+        }
+
+        if (self::sync($order) === null) {
+            $order->add_order_note(sprintf(
+                /* translators: %s: invoice code */
+                __('VeliraPay invoice %s was found paid when this order was cancelled, but could not be read again to bring the order back. Use "Check VeliraPay status" once VeliraPay can be reached.', 'velirapay-for-woocommerce'),
+                WooCommerceOrder::invoiceCodeOf($order),
+            ));
+        }
+    }
+
+    /**
      * Keep WooCommerce's hold stock timer from cancelling an order whose invoice a customer is paying: a charge inside
-     * its rate lock, a transfer confirming or a short payment. An invoice found paid is applied instead. The filter only
-     * ever vetoes, and leaves the timer alone when VeliraPay will never answer for the invoice, such as after the key
-     * was revoked or the mode switched.
+     * its rate lock, a transfer confirming or a short payment. The invoice is read with the key of the mode it was made
+     * in, and one found paid is applied instead. The filter only ever vetoes. An order whose mode has no key that can
+     * read the invoice is kept while it may still be paid, and a test order once the store is back in live mode, or one
+     * made before its mode was kept that the current key cannot read, is left to the timer.
      */
     public static function keepOrderBeingPaid(mixed $shouldCancel, mixed $order = null): mixed
     {
@@ -341,10 +464,16 @@ final class Plugin
         }
 
         $code = WooCommerceOrder::invoiceCodeOf($order);
-        $client = self::gateway()->client();
+        $mode = WooCommerceOrder::invoiceModeOf($order);
 
-        if ($code === '' || $client === null) {
+        if ($code === '' || ! self::settles($mode)) {
             return $shouldCancel;
+        }
+
+        $client = self::clientFor($order);
+
+        if ($client === null) {
+            return $mode === '' ? $shouldCancel : self::keepWithoutKey($order, $code, $mode, $shouldCancel);
         }
 
         if (get_transient(self::UNREACHABLE_TRANSIENT) !== false) {
@@ -354,6 +483,10 @@ final class Plugin
         try {
             $invoice = $client->retrieveInvoice($code);
         } catch (ApiException $exception) {
+            if ($mode !== '' && in_array($exception->status, [401, 403, 404], true)) {
+                return self::keepWithoutKey($order, $code, $mode, $shouldCancel);
+            }
+
             if (! self::isTemporary($exception)) {
                 return $shouldCancel;
             }
@@ -410,8 +543,11 @@ final class Plugin
         }
 
         $order->add_order_note(sprintf(
-            /* translators: 1: invoice number, 2: invoice status */
-            __('VeliraPay invoice %1$s checked: it is %2$s.', 'velirapay-for-woocommerce'),
+            self::settles(WooCommerceOrder::invoiceModeOf($order))
+                /* translators: 1: invoice number, 2: invoice status */
+                ? __('VeliraPay invoice %1$s checked: it is %2$s.', 'velirapay-for-woocommerce')
+                /* translators: 1: invoice number, 2: invoice status */
+                : __('VeliraPay test invoice %1$s checked: it is %2$s. The store is in live mode now, so it was not applied to this order.', 'velirapay-for-woocommerce'),
             is_scalar($invoice['number'] ?? null) ? (string) $invoice['number'] : '',
             is_scalar($invoice['status'] ?? null) ? (string) $invoice['status'] : '',
         ));
@@ -435,7 +571,7 @@ final class Plugin
             return;
         }
 
-        if ($order->has_status(['pending', 'on-hold']) && WooCommerceOrder::invoiceCodeOf($order) !== '') {
+        if (self::isWaitingToSettle($order)) {
             self::sync($order);
         }
     }
@@ -455,7 +591,8 @@ final class Plugin
      */
     public static function syncPendingOrders(): void
     {
-        if (self::gateway()->client() === null || wp_next_scheduled(self::SYNC_BATCH_HOOK) !== false) {
+        // Live orders are settled in either mode, so the live key alone is enough while the store is in test mode.
+        if ((self::gateway()->client() === null && self::gateway()->clientOf('live') === null) || wp_next_scheduled(self::SYNC_BATCH_HOOK) !== false) {
             return;
         }
 
@@ -487,8 +624,14 @@ final class Plugin
         foreach (array_slice($orderIds, 0, 50) as $orderId) {
             $order = wc_get_order($orderId);
 
-            if ($order instanceof WC_Order && $order->get_payment_method() === Gateway::ID && $order->has_status(['pending', 'on-hold']) && WooCommerceOrder::invoiceCodeOf($order) !== '') {
+            if (! $order instanceof WC_Order || $order->get_payment_method() !== Gateway::ID) {
+                continue;
+            }
+
+            if (self::isWaitingToSettle($order)) {
                 self::sync($order);
+            } else {
+                self::settleUnansweredInvoice($order);
             }
         }
 
@@ -692,13 +835,14 @@ final class Plugin
     }
 
     /**
-     * Poll the order's invoice and apply its status, returning the invoice, or null when the API could not be asked.
+     * Poll the order's invoice with the key of the mode it was made in and apply its status, unless it is a test order
+     * and the store is back in live mode, returning the invoice, or null when the API could not be asked.
      *
      * @return array<string, mixed>|null
      */
     private static function sync(WC_Order $order): ?array
     {
-        $client = self::gateway()->client();
+        $client = self::clientFor($order);
         $code = WooCommerceOrder::invoiceCodeOf($order);
 
         if ($client === null || $code === '') {
@@ -713,9 +857,111 @@ final class Plugin
             return null;
         }
 
-        (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $invoice);
+        if (self::settles(WooCommerceOrder::invoiceModeOf($order))) {
+            (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $invoice);
+        }
 
         return $invoice;
+    }
+
+    /**
+     * Look up, without sending it again, the invoices a request whose answer never came back made for an order still
+     * waiting for payment, which the customer was never sent to, once an hour has passed since it was last sent: a paid
+     * one is applied, unless it is a test invoice and the store is back in live mode, and each open one is voided, set
+     * aside first so its void does not cancel the order. One that cannot be voided, with a payment on its way or
+     * VeliraPay out of reach, becomes the order's own while the order has none.
+     */
+    private static function settleUnansweredInvoice(WC_Order $order): void
+    {
+        $attempt = WooCommerceOrder::invoiceAttemptOf($order);
+        $client = $attempt === null ? null : self::gateway()->clientOf($attempt['mode']);
+
+        if ($attempt === null || $client === null || ! $order->has_status(['pending', 'on-hold']) || Gateway::unansweredLookupDue($attempt) > time()) {
+            return;
+        }
+
+        try {
+            $invoices = self::gateway()->unansweredInvoices($order);
+        } catch (ApiException $exception) {
+            wc_get_logger()->error(sprintf('Could not look up the invoice an unanswered request made for order #%s: %s', $order->get_order_number(), $exception->getMessage()), ['source' => self::LOG_SOURCE]);
+
+            return;
+        }
+
+        foreach ($invoices as $invoice) {
+            if ($invoice['status'] === 'paid') {
+                if ($invoice['id'] === WooCommerceOrder::invoiceCodeOf($order) && self::settles($attempt['mode'])) {
+                    (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $invoice);
+                }
+
+                continue;
+            }
+
+            try {
+                $client->voidInvoice($invoice['id']);
+            } catch (ApiException) {
+                if (WooCommerceOrder::invoiceCodeOf($order) === '') {
+                    WooCommerceOrder::restoreInvoice($order, $invoice['id'], is_scalar($invoice['hosted_url'] ?? null) ? (string) $invoice['hosted_url'] : '');
+                }
+            }
+        }
+    }
+
+    /**
+     * Get a client with the key of the mode the order's invoice was made in, or the current mode's for one made before
+     * its mode was kept, or null when that mode has no key.
+     */
+    private static function clientFor(WC_Order $order): ?Client
+    {
+        $mode = WooCommerceOrder::invoiceModeOf($order);
+
+        return $mode === '' ? self::gateway()->client() : self::gateway()->clientOf($mode);
+    }
+
+    /**
+     * Determine if what VeliraPay says about an invoice of a mode is applied to its order: a live invoice's whatever
+     * mode the store was switched to since, a test invoice's only while the store is in test mode, and, for an order
+     * made before its mode was kept, what the current key reads.
+     */
+    private static function settles(string $mode): bool
+    {
+        return $mode !== 'test' || self::gateway()->mode() === 'test';
+    }
+
+    /**
+     * Determine if an order is waiting for a payment its invoice can settle, so polling it may move it on.
+     */
+    private static function isWaitingToSettle(WC_Order $order): bool
+    {
+        return $order->has_status(['pending', 'on-hold'])
+            && WooCommerceOrder::invoiceCodeOf($order) !== ''
+            && self::settles(WooCommerceOrder::invoiceModeOf($order));
+    }
+
+    /**
+     * Keep an order from WooCommerce's hold stock timer while its invoice may still be paid, though the key of the mode it
+     * was made in is missing or cannot read it, noting so once; a webhook can still settle it. An older one is left to the timer.
+     */
+    private static function keepWithoutKey(WC_Order $order, string $code, string $mode, mixed $shouldCancel): mixed
+    {
+        if (! self::mayStillBePaid($order)) {
+            return $shouldCancel;
+        }
+
+        $marker = 'no-key:'.$code;
+        $wrapped = new WooCommerceOrder($order);
+
+        if (! $wrapped->hasHandledEvent($marker)) {
+            $order->add_order_note(sprintf(
+                /* translators: 1: invoice code, 2: "live" or "test" */
+                __('VeliraPay invoice %1$s could not be read: the gateway settings hold no %2$s API key that can read it. The order is kept from the Hold stock timer while the customer may still be paying; check the %2$s API key.', 'velirapay-for-woocommerce'),
+                $code,
+                $mode,
+            ));
+            $wrapped->rememberEvent($marker);
+        }
+
+        return false;
     }
 
     /**
@@ -749,7 +995,7 @@ final class Plugin
             return;
         } catch (ApiException $exception) {
             if ($exception->isConflict()) {
-                self::explainUnvoidable($client, $order, $code);
+                self::explainUnvoidable($client, $order, $code, $mode);
 
                 return;
             }
@@ -777,11 +1023,12 @@ final class Plugin
     }
 
     /**
-     * Say why an invoice VeliraPay refused to void stays payable, and on a cancelled order that was never paid, what its
-     * being paid does to it. A paid or voided one needs nothing said, since VeliraPay reports on it; an open one has a
-     * short payment, or one still confirming.
+     * Have the invoice VeliraPay refused to void because it was paid applied to an order that was never paid, from
+     * WP-Cron once the cancellation is through, or say why an open one stays payable, with a short payment or one still
+     * confirming, and on a cancelled order that was never paid, what its being paid does to it. A test invoice once the
+     * store is back in live mode is only noted, and a voided one needs nothing said.
      */
-    private static function explainUnvoidable(Client $client, ?WC_Order $order, string $code): void
+    private static function explainUnvoidable(Client $client, ?WC_Order $order, string $code, string $mode): void
     {
         try {
             $invoice = $client->retrieveInvoice($code);
@@ -789,11 +1036,31 @@ final class Plugin
             return;
         }
 
-        if (($invoice['status'] ?? null) !== 'open') {
+        $status = $invoice['status'] ?? null;
+
+        if ($status === 'paid') {
+            if (! $order instanceof WC_Order || (new WooCommerceOrder($order))->isPaid()) {
+                return;
+            }
+
+            if (self::settles($mode)) {
+                wp_schedule_single_event(time(), self::SETTLE_HOOK, [$order->get_id()]);
+            } else {
+                $order->add_order_note(sprintf(
+                    /* translators: %s: invoice code */
+                    __('VeliraPay reports that test invoice %s was paid, but the store is in live mode now, so this order was not marked paid.', 'velirapay-for-woocommerce'),
+                    $code,
+                ));
+            }
+
             return;
         }
 
-        self::noteVoid($order, $code, $order instanceof WC_Order && $order->has_status('cancelled') && $order->get_date_paid() === null
+        if ($status !== 'open') {
+            return;
+        }
+
+        self::noteVoid($order, $code, $order instanceof WC_Order && $order->has_status('cancelled') && $order->get_date_paid() === null && self::settles($mode)
             ? sprintf(
                 /* translators: %s: invoice code */
                 __('VeliraPay invoice %s could not be voided: a short payment, or one still confirming, keeps it payable. Check it in the VeliraPay dashboard, where a short payment has to be accepted before it can be refunded. Accepting a short payment brings this order back on hold, and a payment that completes the invoice brings it back to Processing; WooCommerce takes its stock again either way.', 'velirapay-for-woocommerce'),

@@ -36,6 +36,23 @@ final class WooCommerceOrder implements Order
     public const INVOICE_MODE_META = '_velirapay_invoice_mode';
 
     /**
+     * The meta key holding a hash of the customer details that invoice was made out to: name, email and billing details.
+     */
+    public const INVOICE_CUSTOMER_META = '_velirapay_invoice_customer';
+
+    /**
+     * The meta key holding the order's request to create an invoice whose answer never came back: its idempotency key, the
+     * mode it was sent in, when it was first and last sent, the invoice it replaces and its exact body, encoded so that no
+     * store changes a byte of it.
+     */
+    public const INVOICE_ATTEMPT_META = '_velirapay_invoice_attempt';
+
+    /**
+     * The meta key holding how many requests to create an invoice the order has made, so each gets an idempotency key of its own.
+     */
+    public const INVOICE_ATTEMPTS_META = '_velirapay_invoice_attempts';
+
+    /**
      * The meta key holding the ids of the webhook events applied to the order.
      */
     public const EVENTS_META = '_velirapay_events';
@@ -82,11 +99,11 @@ final class WooCommerceOrder implements Order
     }
 
     /**
-     * Remember the invoice created for an order.
+     * Remember the invoice created for an order, which settles the request that made it.
      *
      * @param  array<string, mixed>  $invoice
      */
-    public static function rememberInvoice(WC_Order $order, array $invoice, string $mode = ''): void
+    public static function rememberInvoice(WC_Order $order, array $invoice, string $mode = '', string $customer = ''): void
     {
         $previous = self::invoiceCodeOf($order);
         $code = is_scalar($invoice['id'] ?? null) ? (string) $invoice['id'] : '';
@@ -104,7 +121,94 @@ final class WooCommerceOrder implements Order
             $order->update_meta_data(self::INVOICE_MODE_META, $mode);
         }
 
+        // Who it was made out to, so a customer who corrects their details before paying gets an invoice that carries them.
+        if ($customer !== '') {
+            $order->update_meta_data(self::INVOICE_CUSTOMER_META, $customer);
+        }
+
+        $order->delete_meta_data(self::INVOICE_ATTEMPT_META);
         $order->save();
+    }
+
+    /**
+     * Record a new request to create the order's invoice before it is sent, so that one whose answer never comes back
+     * can be sent again exactly as it was, under its own idempotency key.
+     *
+     * @param  string  $body  The request's JSON, byte for byte.
+     * @return array{key: string, mode: string, time: int, sent: int, replaced: string, body: string}
+     */
+    public static function startInvoiceAttempt(WC_Order $order, string $mode, string $replaced, string $body): array
+    {
+        $made = $order->get_meta(self::INVOICE_ATTEMPTS_META);
+        $number = (is_numeric($made) ? (int) $made : 0) + 1;
+        $attempt = ['key' => sprintf('woocommerce-order-%d-%s-%d', $order->get_id(), $order->get_order_key(), $number), 'mode' => $mode, 'time' => time(), 'sent' => time(), 'replaced' => $replaced];
+
+        $order->update_meta_data(self::INVOICE_ATTEMPTS_META, (string) $number);
+        $order->update_meta_data(self::INVOICE_ATTEMPT_META, [...$attempt, 'body' => bin2hex($body)]);
+        $order->save();
+
+        return [...$attempt, 'body' => $body];
+    }
+
+    /**
+     * Note that the order's unanswered request to create an invoice is being sent again now, so its invoice is not looked
+     * up while it may still be running.
+     */
+    public static function markInvoiceAttemptSent(WC_Order $order): void
+    {
+        $attempt = $order->get_meta(self::INVOICE_ATTEMPT_META);
+
+        if (is_array($attempt)) {
+            $order->update_meta_data(self::INVOICE_ATTEMPT_META, [...$attempt, 'sent' => time()]);
+            $order->save();
+        }
+    }
+
+    /**
+     * Get the order's request to create an invoice whose answer never came back, with its body decoded, or null.
+     *
+     * @return array{key: string, mode: string, time: int, sent: int, replaced: string, body: string}|null
+     */
+    public static function invoiceAttemptOf(WC_Order $order): ?array
+    {
+        $attempt = $order->get_meta(self::INVOICE_ATTEMPT_META);
+
+        if (! is_array($attempt)) {
+            return null;
+        }
+
+        $key = $attempt['key'] ?? null;
+        $mode = $attempt['mode'] ?? null;
+        $time = $attempt['time'] ?? null;
+        $sent = $attempt['sent'] ?? null;
+        $replaced = $attempt['replaced'] ?? null;
+        $body = is_string($attempt['body'] ?? null) && preg_match('/^(?:[0-9a-f]{2})*$/', $attempt['body']) === 1 ? hex2bin($attempt['body']) : false;
+
+        if (! is_string($key) || $key === '' || ! in_array($mode, ['live', 'test'], true) || ! is_numeric($time) || ! is_numeric($sent) || ! is_string($replaced) || $body === false) {
+            return null;
+        }
+
+        return ['key' => $key, 'mode' => $mode, 'time' => (int) $time, 'sent' => (int) $sent, 'replaced' => $replaced, 'body' => $body];
+    }
+
+    /**
+     * Forget the order's unanswered request to create an invoice, once what it made is known, or when the order's
+     * personal data, which its body carries, is removed.
+     */
+    public static function forgetInvoiceAttempt(WC_Order $order): void
+    {
+        $order->delete_meta_data(self::INVOICE_ATTEMPT_META);
+        $order->save();
+    }
+
+    /**
+     * Get the hash of the customer details the order's invoice was made out to, or an empty string for one made before it was kept.
+     */
+    public static function invoiceCustomerOf(WC_Order $order): string
+    {
+        $customer = $order->get_meta(self::INVOICE_CUSTOMER_META);
+
+        return is_string($customer) ? $customer : '';
     }
 
     /**
@@ -120,11 +224,17 @@ final class WooCommerceOrder implements Order
     /**
      * Set the order's invoice aside as one it replaced, before it is voided or replaced: news of its void is then not
      * taken for the order's own, and polling leaves the order alone until a new invoice is remembered.
+     *
+     * @param  string  $mode  The mode it was made in, kept for an invoice the order never remembered, whose news is only applied in that mode, or an empty string.
      */
-    public static function setInvoiceAside(WC_Order $order, string $code): void
+    public static function setInvoiceAside(WC_Order $order, string $code, string $mode = ''): void
     {
         if (! in_array($code, self::supersededInvoiceCodesOf($order), true)) {
             $order->add_meta_data(self::SUPERSEDED_INVOICE_CODE_META, $code);
+        }
+
+        if ($mode !== '') {
+            $order->update_meta_data(self::INVOICE_MODE_META, $mode);
         }
 
         $order->delete_meta_data(self::INVOICE_CODE_META);
@@ -157,6 +267,14 @@ final class WooCommerceOrder implements Order
     public function paysThroughGateway(): bool
     {
         return $this->order->get_payment_method() === Gateway::ID;
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function invoiceMode(): string
+    {
+        return self::invoiceModeOf($this->order);
     }
 
     /**

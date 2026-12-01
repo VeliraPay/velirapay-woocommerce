@@ -103,7 +103,10 @@ final class GatewayTest extends TestCase
             'POST invoices' => [500, '{"message":"Server Error"}'],
         ]);
         $this->gateway()->process_payment(1042);
-        $this->route(['POST invoices' => [201, self::invoiceJson('newinvoice34', 'open', '64.90')]]);
+        $this->route([
+            'POST invoices' => [201, self::invoiceJson('newinvoice34', 'open', '64.90')],
+            'GET invoices/newinvoice34' => [200, self::invoiceJson('newinvoice34', 'open', '64.90')],
+        ]);
 
         $result = $this->gateway()->process_payment(1042);
 
@@ -117,17 +120,18 @@ final class GatewayTest extends TestCase
     }
 
     /**
-     * Answer as VeliraPay does once a first request made the order's invoice and its answer was lost: every later request under that key is told the outcome is unknown.
+     * Answer as VeliraPay does once a first request made the order's invoice and its answer was lost: every later request under that key is told the outcome is unknown, and one under another key makes a second invoice.
      *
-     * @param  int  $held  How many open invoices VeliraPay lists for the order: the one the lost request made, none, or more.
-     * @param  int  $listing  The status the list of open invoices answers with.
+     * @param  int  $held  How many invoices that fit the order VeliraPay lists: the one the lost request made, none, or more.
+     * @param  int  $listing  The status the list of invoices answers with.
      * @param  bool  $paid  Whether the invoice the lost request made was paid before the customer tried again.
      */
     private function loseTheFirstAnswer(int $held = 1, int $listing = 200, bool $paid = false): void
     {
         $made = null;
+        $firstKey = null;
 
-        $GLOBALS['velirapay_test_http'] = function (string $url, array $args) use (&$made, $held, $listing, $paid): array {
+        $GLOBALS['velirapay_test_http'] = function (string $url, array $args) use (&$made, &$firstKey, $held, $listing, $paid): array {
             $route = (is_string($args['method'] ?? null) ? $args['method'] : '').' '.substr($url, strlen('https://api.velirapay.com/v1/'));
             $headers = is_array($args['headers'] ?? null) ? $args['headers'] : [];
             $key = is_string($headers['Idempotency-Key'] ?? null) ? $headers['Idempotency-Key'] : null;
@@ -136,18 +140,15 @@ final class GatewayTest extends TestCase
             $invoice = fn (string $code): array => [...$asked, 'id' => $code, 'number' => 'INV-'.$code, 'status' => 'open', 'hosted_url' => 'https://velirapay.com/i/'.$code, 'charges' => []];
 
             if ($route === 'POST invoices' && $made === null) {
+                $firstKey = $key;
                 $made = [...$invoice('firstinvoice1'), ...($paid ? ['status' => 'paid', 'charges' => [['id' => 'charge000001', 'status' => 'paid', 'accepted_at' => null, 'paid_at' => '2026-11-27T10:00:00Z']]] : [])];
 
                 return ['status' => 500, 'body' => '{"message":"Server Error"}'];
             }
 
-            // Each list holds the invoices of the status it was asked for.
-            $ofItsStatus = str_contains($route, 'status='.($paid ? 'paid' : 'open'));
-
             return match (true) {
-                $route === 'POST invoices' && str_ends_with((string) $key, '-again') => ['status' => 201, 'body' => (string) json_encode(['data' => $invoice('secondinvoice')])],
+                $route === 'POST invoices' && $key !== $firstKey => ['status' => 201, 'body' => (string) json_encode(['data' => $invoice('secondinvoice')])],
                 $route === 'POST invoices' => ['status' => 409, 'body' => '{"message":"A request with this Idempotency-Key was started and its answer was lost.","code":"idempotency_outcome_unknown"}'],
-                str_starts_with($route, 'GET invoices?') && ! $ofItsStatus => ['status' => 200, 'body' => '{"data":[]}'],
                 str_starts_with($route, 'GET invoices?') => ['status' => $listing, 'body' => (string) json_encode(['data' => array_fill(0, $held, $made)])],
                 $route === 'GET invoices/firstinvoice1' => ['status' => 200, 'body' => (string) json_encode(['data' => $made])],
                 default => ['status' => 404, 'body' => '{"message":"No such object."}'],
@@ -170,7 +171,7 @@ final class GatewayTest extends TestCase
         $this->assertSame('success', $attempts[1]['result']);
         $this->assertSame('firstinvoice1', WooCommerceOrder::invoiceCodeOf($order));
         $this->assertTrue($order->is_paid());
-        $this->assertCount(0, array_filter($this->sent, static fn (array $request): bool => $request[0] === 'POST invoices' && str_ends_with((string) $request[1], '-again')));
+        $this->assertSame(['woocommerce-order-1042-wc_order_example-1'], array_values(array_unique(array_column(array_filter($this->sent, static fn (array $request): bool => $request[0] === 'POST invoices'), 1))));
     }
 
     /**
@@ -189,8 +190,7 @@ final class GatewayTest extends TestCase
 
         $this->assertSame('firstinvoice1', WooCommerceOrder::invoiceCodeOf($order));
         $keys = array_column(array_filter($this->sent, static fn (array $request): bool => $request[0] === 'POST invoices'), 1);
-        $this->assertCount(2, $keys);
-        $this->assertSame([], array_filter($keys, static fn (?string $key): bool => str_ends_with((string) $key, '-again')));
+        $this->assertSame(['woocommerce-order-1042-wc_order_example-1', 'woocommerce-order-1042-wc_order_example-1'], $keys);
     }
 
     /**
@@ -207,7 +207,7 @@ final class GatewayTest extends TestCase
         $this->assertSame(['result' => 'success', 'redirect' => 'https://velirapay.com/i/secondinvoice'], $this->gateway()->process_payment(1042));
         $this->assertSame('secondinvoice', WooCommerceOrder::invoiceCodeOf($order));
         $keys = array_column(array_filter($this->sent, static fn (array $request): bool => $request[0] === 'POST invoices'), 1);
-        $this->assertSame($keys[1].'-again', $keys[2]);
+        $this->assertSame(['woocommerce-order-1042-wc_order_example-1', 'woocommerce-order-1042-wc_order_example-1', 'woocommerce-order-1042-wc_order_example-2'], $keys);
     }
 
     /**
@@ -236,7 +236,7 @@ final class GatewayTest extends TestCase
         $this->assertSame(['result' => 'failure'], $this->gateway()->process_payment(1042));
         $this->assertSame('', WooCommerceOrder::invoiceCodeOf($order));
         $this->assertSame('pending', $order->get_status());
-        $this->assertSame([], array_filter($this->sent, static fn (array $request): bool => str_ends_with((string) $request[1], '-again')));
+        $this->assertNotContains('woocommerce-order-1042-wc_order_example-2', array_column($this->sent, 1));
     }
 
     /**
@@ -409,7 +409,7 @@ final class GatewayTest extends TestCase
         $this->assertContains('VeliraPay did not take the billing details, so the invoice was made without them: This is not a VAT number used in Germany.', array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
     }
 
-    public function test_an_order_without_billing_details_keeps_the_idempotency_key_it_had(): void
+    public function test_the_first_request_for_an_orders_invoice_carries_its_first_attempts_key(): void
     {
         $GLOBALS['velirapay_test_orders'] = [1042 => new WC_Order(1042)];
         $sent = ['body' => [], 'key' => null];
@@ -421,8 +421,70 @@ final class GatewayTest extends TestCase
 
         $this->gateway()->process_payment(1042);
 
-        // The key of 0.4.10: the order's details alone, so a retry across the update finds the invoice it made.
-        $this->assertSame('woocommerce-order-1042-wc_order_example-'.substr(sha1("\n".(string) wp_json_encode($sent['body'])), 0, 16), $sent['key']);
+        // Numbered rather than worked out from the details, so a retry with corrected details still asks under the same key.
+        $this->assertSame('woocommerce-order-1042-wc_order_example-1', $sent['key']);
+    }
+
+    /**
+     * A customer who goes back from the invoice page and corrects their email and company is sent to an invoice made out
+     * to them, the first one voided, since VeliraPay sends the receipt to the invoice's email and prints its company.
+     */
+    public function test_a_retry_with_corrected_customer_details_replaces_the_open_invoice(): void
+    {
+        $order = new WC_Order(1042);
+        $order->set_billing_email('grace@exmaple.com');
+        $order->set_billing_company('Acme Gmbh');
+        $GLOBALS['velirapay_test_orders'] = [1042 => $order];
+        $bodies = [];
+        $GLOBALS['velirapay_test_http'] = static function (string $url, array $args) use (&$bodies): array {
+            $route = (is_string($args['method'] ?? null) ? $args['method'] : '').' '.substr($url, strlen('https://api.velirapay.com/v1/'));
+
+            if ($route === 'POST invoices') {
+                $bodies[] = self::sentRequest($args)['body'];
+
+                return ['status' => 201, 'body' => self::invoiceJson(count($bodies) === 1 ? 'oldinvoice12' : 'newinvoice34', 'open', '49.90')];
+            }
+
+            return match ($route) {
+                'GET invoices/oldinvoice12' => ['status' => 200, 'body' => self::invoiceJson('oldinvoice12', 'open', '49.90')],
+                'POST invoices/oldinvoice12/void' => ['status' => 200, 'body' => self::invoiceJson('oldinvoice12', 'void', '49.90')],
+                default => ['status' => 404, 'body' => '{"message":"No such object."}'],
+            };
+        };
+
+        $this->gateway()->process_payment(1042);
+
+        // Unchanged, a retry is sent back to the invoice the order has.
+        $this->assertSame(['result' => 'success', 'redirect' => 'https://velirapay.com/i/oldinvoice12'], $this->gateway()->process_payment(1042));
+        $this->assertCount(1, $bodies);
+
+        $order->set_billing_email('grace@example.com');
+        $order->set_billing_company('Acme GmbH');
+
+        $this->assertSame(['result' => 'success', 'redirect' => 'https://velirapay.com/i/newinvoice34'], $this->gateway()->process_payment(1042));
+        $this->assertSame(['grace@example.com', 'Acme GmbH'], [$bodies[1]['customer_email'] ?? null, $bodies[1]['customer_business_name'] ?? null]);
+        $this->assertSame('newinvoice34', WooCommerceOrder::invoiceCodeOf($order));
+        $this->assertSame(['oldinvoice12'], WooCommerceOrder::supersededInvoiceCodesOf($order));
+    }
+
+    /**
+     * An invoice with a payment on its way cannot be voided, so it is kept, made out as it was, and the order says why.
+     */
+    public function test_an_invoice_being_paid_is_kept_when_the_customer_corrects_their_details(): void
+    {
+        $order = new WC_Order(1042);
+        $order->update_meta_data(WooCommerceOrder::INVOICE_CODE_META, 'oldinvoice12');
+        $order->update_meta_data(WooCommerceOrder::INVOICE_CUSTOMER_META, 'made out to someone else');
+        $GLOBALS['velirapay_test_orders'] = [1042 => $order];
+        $this->route([
+            'GET invoices/oldinvoice12' => [200, self::invoiceJson('oldinvoice12', 'open', '49.90')],
+            'POST invoices/oldinvoice12/void' => [409, '{"message":"Only open invoices without a payment on its way can be voided."}'],
+        ]);
+
+        $this->assertSame(['result' => 'success', 'redirect' => 'https://velirapay.com/i/oldinvoice12'], $this->gateway()->process_payment(1042));
+        $this->assertSame('oldinvoice12', WooCommerceOrder::invoiceCodeOf($order));
+        $this->assertNotContains('POST invoices', array_column($this->sent, 0));
+        $this->assertSame(['The customer\'s details on the order changed, but VeliraPay invoice oldinvoice12 already has a payment on its way, so it was kept with the details it was made out to.'], array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
     }
 
     /**

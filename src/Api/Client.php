@@ -80,14 +80,24 @@ final class Client
     /**
      * Create an invoice.
      *
-     * @param  array<string, mixed>  $params
+     * @param  array<string, mixed>|string  $params  The invoice's details, or the JSON they were encoded to, sent byte for byte.
      * @return array<string, mixed>
      *
      * @throws ApiException
      */
-    public function createInvoice(array $params, string $idempotencyKey): array
+    public function createInvoice(array|string $params, string $idempotencyKey): array
     {
         return $this->request('POST', 'invoices', $params, $idempotencyKey);
+    }
+
+    /**
+     * Encode a request body as the client sends it.
+     *
+     * @param  array<string, mixed>  $body
+     */
+    public static function encode(array $body): string
+    {
+        return (string) wp_json_encode($body, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     }
 
     /**
@@ -103,39 +113,16 @@ final class Client
     }
 
     /**
-     * List the newest open invoices whose number, customer name or customer email holds a term, a hundred at most.
+     * List a page of the invoices, of every status, whose number, customer name or customer email holds a term, newest
+     * first, a hundred to a page.
      *
      * @return list<array<array-key, mixed>>
      *
      * @throws ApiException
      */
-    public function openInvoicesMatching(string $search): array
+    public function invoicesMatching(string $search, int $page): array
     {
-        return $this->invoicesMatching($search, 'open');
-    }
-
-    /**
-     * List the paid invoices whose number or customer contains the search text, newest first, up to the most the API gives at once.
-     *
-     * @return list<array<array-key, mixed>>
-     *
-     * @throws ApiException
-     */
-    public function paidInvoicesMatching(string $search): array
-    {
-        return $this->invoicesMatching($search, 'paid');
-    }
-
-    /**
-     * List the invoices of one status whose number or customer contains the search text.
-     *
-     * @return list<array<array-key, mixed>>
-     *
-     * @throws ApiException
-     */
-    private function invoicesMatching(string $search, string $status): array
-    {
-        $invoices = $this->request('GET', 'invoices?'.http_build_query(['status' => $status, 'search' => $search, 'per_page' => self::LISTED], '', '&', PHP_QUERY_RFC3986));
+        $invoices = $this->request('GET', 'invoices?'.http_build_query(['search' => $search, 'per_page' => self::LISTED, 'page' => $page], '', '&', PHP_QUERY_RFC3986));
 
         return array_values(array_filter($invoices, 'is_array'));
     }
@@ -169,13 +156,13 @@ final class Client
     /**
      * Send a request and return the object the API answered with.
      *
-     * @param  array<string, mixed>|null  $body
+     * @param  array<string, mixed>|string|null  $body  The body, or the JSON it was encoded to, sent byte for byte.
      * @param  int  $timeout  How many seconds the request may take.
      * @return array<string, mixed>
      *
      * @throws ApiException
      */
-    public function request(string $method, string $path, ?array $body = null, ?string $idempotencyKey = null, int $timeout = self::TIMEOUT): array
+    public function request(string $method, string $path, array|string|null $body = null, ?string $idempotencyKey = null, int $timeout = self::TIMEOUT): array
     {
         $headers = [
             'Authorization' => 'Bearer '.$this->apiKey,
@@ -183,11 +170,10 @@ final class Client
             'User-Agent' => $this->userAgent,
         ];
 
-        $encoded = null;
+        $encoded = is_array($body) ? self::encode($body) : $body;
 
-        if ($body !== null) {
+        if ($encoded !== null) {
             $headers['Content-Type'] = 'application/json';
-            $encoded = (string) wp_json_encode($body, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         }
 
         if ($idempotencyKey !== null) {

@@ -27,6 +27,11 @@ interface Order
     public function paysThroughGateway(): bool;
 
     /**
+     * Get the mode the order's invoice was made in, "live" or "test", or an empty string for one made before that was kept.
+     */
+    public function invoiceMode(): string;
+
+    /**
      * Get what the order comes to, such as "49.90".
      */
     public function total(): string;

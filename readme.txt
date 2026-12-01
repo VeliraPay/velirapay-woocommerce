@@ -35,6 +35,7 @@ This plugin connects to VeliraPay's API, https://api.velirapay.com, the crypto p
 * On the store's pages and the block checkout, while a customer has something in the cart or pays for an existing order, it reads which coins the store's VeliraPay account takes in the store currency, at most once every ten minutes, sending nothing about the customer or the cart.
 * It reads the order's invoice when the customer opens the order-received page, when you choose "Check VeliraPay status", every hour for orders waiting for payment, and before WooCommerce's "Hold stock" timer cancels an order.
 * It voids the order's invoice when the order is cancelled, trashed or deleted.
+* When VeliraPay's answer to a request for an invoice never arrived, it sends that request again, or looks its invoice up among the account's invoices by the customer's email or name, when the customer tries again, when the order is cancelled or trashed, and in the hourly check.
 * When you save an API key, it reads the account and its invoices to check the key.
 
 The customer then pays on VeliraPay's hosted invoice page, and VeliraPay sends the store signed webhooks about the invoice. VeliraPay's terms of service: https://velirapay.com/terms. Its privacy policy: https://velirapay.com/privacy.
@@ -76,7 +77,7 @@ It stays "Pending payment" with the invoice's number and link in its notes. When
 
 = Does cancelling an order stop the payment? =
 
-Cancelling an order voids its invoice, so the hosted page no longer takes payment. An invoice with a payment already on its way cannot be voided. If that invoice is paid after all, the order is brought back as a pending one would be, once VeliraPay's invoice.paid webhook arrives or you choose "Check VeliraPay status" (the hourly check and the order-received page skip cancelled orders): it goes "Processing", or "On hold" when the invoice was paid by accepting a short or late payment, and WooCommerce takes its stock again. Until then, news of the payment only adds notes to the cancelled order.
+Cancelling an order voids its invoice, so the hosted page no longer takes payment. An invoice found already paid is applied to the order right after the cancellation, as its invoice.paid webhook would be. An invoice with a payment already on its way cannot be voided. If that invoice is paid after all, the order is brought back as a pending one would be, once VeliraPay's invoice.paid webhook arrives or you choose "Check VeliraPay status" (the hourly check and the order-received page skip cancelled orders): it goes "Processing", or "On hold" when the invoice was paid by accepting a short or late payment, and WooCommerce takes its stock again. Until then, news of the payment only adds notes to the cancelled order.
 
 = What if the customer pays too little, or too late? =
 
@@ -92,7 +93,7 @@ Hourly polling works through every eligible order in batches of up to 50, at lea
 
 Yes. Turn on test mode and use a test API key and a test endpoint: payments then run on the test networks, and a test charge's page in the VeliraPay dashboard has a "Simulate payment" button.
 
-An order with an existing invoice keeps that invoice when you switch modes or accounts. To retry or check such an order, restore the original mode and account's API key; a live invoice is never replaced with a test invoice.
+An order keeps its invoice, and the mode it was made in, when you switch modes. A live order goes on being completed, polled and kept from the "Hold stock" timer while the store is in test mode, as long as the live API key and webhook secret stay saved. A test order is never completed once the store is back in live mode: what VeliraPay says of its payment is only noted on it. Retrying the payment of an order made in the other mode, or with another account's key, fails rather than replace its invoice.
 
 = Does VeliraPay email my customers? =
 
@@ -113,13 +114,13 @@ By hand. Send the coins back from your wallet and record the refund in the Velir
 * Billing details VeliraPay refuses are left out and noted on the order rather than stopping the payment.
 
 = 0.4.10 =
-* An order whose first invoice was paid while the plugin could not tell whether it had been created is now completed from that invoice, instead of the customer being asked to pay a second one.
+* An order whose first invoice was paid while the plugin could not tell whether it had been created is now completed from that invoice when the plugin finds it, instead of the customer being asked to pay a second one.
 * Cancelling or trashing an order voids its invoice in the mode it was made in, even when the store has switched between test and live since.
 
 = 0.4.9 =
 * A void notice delivered after an invoice was paid no longer cancels the order held for you.
 * A payment notice that does not say whether you accepted a short payment is checked against VeliraPay before the order is completed, and waits to be sent again while VeliraPay cannot be reached or no API key is saved.
-* An order never gets a second invoice when the answer to its first was lost: the plugin finds the first one again.
+* When the answer to an order's first invoice was lost and VeliraPay cannot say whether it was made, the plugin looks for it among the open invoices before making another. A retry with changed details, or a day later, could still make a second one.
 * News of an old invoice no longer completes or cancels an order that moved to another payment method.
 
 = 0.4.8 =

@@ -41,6 +41,11 @@ final class FakeOrder implements Order
     public bool $throughGateway = true;
 
     /**
+     * The mode the order's invoice was made in, or an empty string for one made before that was kept.
+     */
+    public string $invoiceMode = '';
+
+    /**
      * Create an order in a status, for a total.
      */
     public function __construct(public string $status = 'pending', public string $total = '49.90', public string $currency = 'EUR') {}
@@ -59,6 +64,14 @@ final class FakeOrder implements Order
     public function paysThroughGateway(): bool
     {
         return $this->throughGateway;
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function invoiceMode(): string
+    {
+        return $this->invoiceMode;
     }
 
     /**

@@ -45,9 +45,27 @@ final class Gateway extends WC_Payment_Gateway
     private const SECRET_PREFIX = 'whsec_';
 
     /**
-     * What is added to an invoice's idempotency key once VeliraPay cannot say what the first request under it did and holds no invoice it made.
+     * How many hours a request to create an invoice whose answer never came back is sent again under its idempotency key:
+     * an hour inside the day VeliraPay keeps the key for, after which the same request would make a second invoice.
      */
-    private const SECOND_KEY = '-again';
+    private const RESEND_HOURS = 23;
+
+    /**
+     * How many minutes after it was last sent such a request can no longer be running, so its invoice is looked up without
+     * sending it again only from then on, and only then can finding none show that it made none.
+     */
+    private const UNANSWERED_MINUTES = 60;
+
+    /**
+     * How many pages of a hundred invoices are read looking for the invoice such a request made, before the checkout
+     * stops rather than make another on a guess.
+     */
+    private const LOOKUP_PAGES = 3;
+
+    /**
+     * The fields of an invoice that carry the customer's billing details.
+     */
+    private const BILLING_FIELDS = ['customer_business_name', 'customer_tax_id', 'customer_address'];
 
     /**
      * The order meta keys the common VAT plugins keep a customer's VAT number under: WooCommerce EU VAT Number, the older
@@ -522,6 +540,11 @@ final class Gateway extends WC_Payment_Gateway
      */
     private function invoiceFor(WC_Order $order, Client $client): array
     {
+        // A request whose answer never came back may have made the order's invoice, which is found before another is asked for.
+        if (WooCommerceOrder::invoiceCodeOf($order) === '') {
+            $this->resolveAttempt($order);
+        }
+
         $amount = wc_format_decimal($order->get_total(), 2);
         $currency = $order->get_currency();
         $code = WooCommerceOrder::invoiceCodeOf($order);
@@ -534,19 +557,23 @@ final class Gateway extends WC_Payment_Gateway
             return $existing;
         }
 
-        if ($existing !== null && $status === 'open' && ($existing['amount'] ?? null) === $amount && ($existing['currency'] ?? null) === $currency) {
-            return $existing;
-        }
-
         $name = trim($order->get_formatted_billing_full_name());
         $email = $this->customerEmail($order);
+        $billing = self::billingDetails($order);
+        $customer = self::customerHash($name, $email, $billing);
+        $sameAmount = ($existing['amount'] ?? null) === $amount && ($existing['currency'] ?? null) === $currency;
+
+        // One made before who it was made out to was kept is reused while its amount matches, as it always was.
+        if ($existing !== null && $status === 'open' && $sameAmount && in_array(WooCommerceOrder::invoiceCustomerOf($order), ['', $customer], true)) {
+            return $existing;
+        }
 
         // Validate the replacement before voiding the order's current invoice.
         if ($name === '' && $email === '') {
             throw new InvalidArgumentException(esc_html__('please enter your billing name or email address to pay.', 'velirapay-for-woocommerce'));
         }
 
-        if ($existing !== null && $status === 'open' && ! $this->voidOutdated($client, $order, $code, $existing)) {
+        if ($existing !== null && $status === 'open' && ! $this->voidOutdated($client, $order, $code, $existing, $sameAmount)) {
             return $existing;
         }
 
@@ -574,10 +601,8 @@ final class Gateway extends WC_Payment_Gateway
             ...self::returnAddresses($this->get_return_url($order), $order->get_checkout_payment_url()),
         ];
 
-        $billing = self::billingDetails($order);
-
         try {
-            $invoice = $this->createInvoice($client, [...$params, ...$billing], self::idempotencyKey($order, $replaced, [...$params, ...$billing]));
+            $invoice = $this->createInvoice($order, $client, [...$params, ...$billing], $replaced);
         } catch (ApiException $exception) {
             if ($billing === [] || ! self::refusesOnlyBillingDetails($exception)) {
                 throw $exception;
@@ -590,10 +615,10 @@ final class Gateway extends WC_Payment_Gateway
                 $exception->getMessage(),
             ));
 
-            $invoice = $this->createInvoice($client, $params, self::idempotencyKey($order, $replaced, $params));
+            $invoice = $this->createInvoice($order, $client, $params, $replaced);
         }
 
-        WooCommerceOrder::rememberInvoice($order, $invoice, $this->mode());
+        WooCommerceOrder::rememberInvoice($order, $invoice, $this->mode(), $customer);
 
         $order->add_order_note(sprintf(
             /* translators: 1: invoice number, 2: hosted page URL */
@@ -602,23 +627,189 @@ final class Gateway extends WC_Payment_Gateway
             is_scalar($invoice['hosted_url'] ?? null) ? (string) $invoice['hosted_url'] : '',
         ));
 
-        // Made by an earlier request whose answer was lost and paid since: the order is paid, not waiting for a payment.
-        if (($invoice['status'] ?? null) === 'paid') {
-            (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $invoice);
-        }
-
         return $invoice;
     }
 
     /**
-     * Get the idempotency key of an order's invoice: keyed by the invoice it replaces as well as its details, so a replay can
-     * never hand back an invoice voided since, and a retry after a creation whose answer was lost gets that invoice rather than a second one.
+     * Find the invoices the order's request whose answer never came back may have made, without sending it again, which
+     * would make the invoice had it never reached VeliraPay. Each open one is set aside among the invoices the order
+     * replaced, so news of it reaches the order without being taken for its own, and a paid one becomes the order's. The
+     * request is forgotten once every invoice that fits it was read and some were found, or none was and it is known to
+     * have made none; until then it is kept.
      *
-     * @param  array<string, mixed>  $params
+     * @return list<array{id: non-empty-string, status: 'open'|'paid', ...<string, mixed>}> The open and paid invoices found, or none while the order has its own invoice.
+     *
+     * @throws ApiException when the invoices could not be read, or none fits within the pages read; the request is kept.
      */
-    private static function idempotencyKey(WC_Order $order, string $replaced, array $params): string
+    public function unansweredInvoices(WC_Order $order): array
     {
-        return sprintf('woocommerce-order-%d-%s-%s', $order->get_id(), $order->get_order_key(), substr(sha1($replaced."\n".(string) wp_json_encode($params)), 0, 16));
+        $attempt = WooCommerceOrder::invoiceAttemptOf($order);
+
+        if ($attempt === null || WooCommerceOrder::invoiceCodeOf($order) !== '') {
+            return [];
+        }
+
+        [$found, $complete] = $this->invoicesFitting($order, $this->attemptClient($attempt), $attempt);
+
+        if ($found === [] && ! $complete) {
+            throw self::undecided();
+        }
+
+        foreach ($found as $invoice) {
+            if ($invoice['status'] === 'open') {
+                WooCommerceOrder::setInvoiceAside($order, $invoice['id'], $attempt['mode']);
+            }
+        }
+
+        // Remembered after the open ones are set aside, since setting one aside clears the order's own.
+        foreach ($found as $invoice) {
+            if ($invoice['status'] === 'paid') {
+                WooCommerceOrder::rememberInvoice($order, $invoice, $attempt['mode']);
+            }
+        }
+
+        if ($complete && ($found !== [] || self::madeNothing($attempt))) {
+            WooCommerceOrder::forgetInvoiceAttempt($order);
+        }
+
+        return $found;
+    }
+
+    /**
+     * Get when the invoice of a request whose answer never came back may be looked up without sending it again: an hour
+     * after it was last sent, once it can no longer be running.
+     *
+     * @param  array{key: string, mode: string, time: int, sent: int, replaced: string, body: string}  $attempt
+     */
+    public static function unansweredLookupDue(array $attempt): int
+    {
+        return $attempt['sent'] + self::UNANSWERED_MINUTES * MINUTE_IN_SECONDS;
+    }
+
+    /**
+     * Settle the order's request to create an invoice whose answer never came back, making the invoice it made the order's.
+     *
+     * While VeliraPay keeps its idempotency key, the request is sent again exactly as it was: VeliraPay answers with the
+     * invoice it made, or makes it now. Otherwise the invoice is looked for among the account's. It is taken as made out
+     * to the customer, with billing details they may have corrected since, unless their email changed, which VeliraPay
+     * sends the receipt to. A request known to have made none is forgotten, so the next one gets an idempotency key of its own.
+     *
+     * @throws ApiException when what the request did cannot be told yet, so that nothing is created on a guess; it is kept.
+     */
+    private function resolveAttempt(WC_Order $order): void
+    {
+        $attempt = WooCommerceOrder::invoiceAttemptOf($order);
+
+        if ($attempt === null) {
+            return;
+        }
+
+        $client = $this->attemptClient($attempt);
+
+        if (self::keyHeld($attempt)) {
+            $invoice = $this->resend($order, $client, $attempt);
+        } else {
+            $invoice = $this->earlierInvoice($order, $client, $attempt);
+
+            if ($invoice === null && ! self::madeNothing($attempt)) {
+                throw self::undecided();
+            }
+        }
+
+        if ($invoice === null) {
+            WooCommerceOrder::forgetInvoiceAttempt($order);
+
+            return;
+        }
+
+        $sent = self::decoded($attempt['body']);
+        $email = $this->customerEmail($order);
+
+        $madeOutTo = ($sent['customer_email'] ?? '') === $email
+            ? self::customerHash(trim($order->get_formatted_billing_full_name()), $email, self::billingDetails($order))
+            : self::customerHash(is_string($sent['customer_name'] ?? null) ? $sent['customer_name'] : '', is_string($sent['customer_email'] ?? null) ? $sent['customer_email'] : '', array_intersect_key($sent, array_flip(self::BILLING_FIELDS)));
+
+        WooCommerceOrder::rememberInvoice($order, $invoice, $attempt['mode'], $madeOutTo);
+    }
+
+    /**
+     * Get a client with the key of the mode an unanswered request was sent in, whatever mode the store is in now.
+     *
+     * @param  array{key: string, mode: string, time: int, sent: int, replaced: string, body: string}  $attempt
+     *
+     * @throws ApiException when that mode has no key of its own, so the request is neither sent again nor looked up in another mode.
+     */
+    private function attemptClient(array $attempt): Client
+    {
+        return $this->clientOf($attempt['mode']) ?? throw self::undecided();
+    }
+
+    /**
+     * Determine if VeliraPay still keeps an unanswered request's idempotency key, so it can be sent again exactly as it was.
+     *
+     * @param  array{key: string, mode: string, time: int, sent: int, replaced: string, body: string}  $attempt
+     */
+    private static function keyHeld(array $attempt): bool
+    {
+        return $attempt['time'] > time() - self::RESEND_HOURS * HOUR_IN_SECONDS;
+    }
+
+    /**
+     * Determine if finding no invoice of an unanswered request shows that it made none: VeliraPay no longer keeps its key,
+     * which the customer's next try would otherwise send it again under, and it can no longer be running.
+     *
+     * @param  array{key: string, mode: string, time: int, sent: int, replaced: string, body: string}  $attempt
+     */
+    private static function madeNothing(array $attempt): bool
+    {
+        return ! self::keyHeld($attempt) && self::unansweredLookupDue($attempt) <= time();
+    }
+
+    /**
+     * Send an unanswered request to create the order's invoice again, exactly as it was, under its idempotency key, and get
+     * the invoice VeliraPay answers with, or null when it refused the request and so made nothing.
+     *
+     * When VeliraPay cannot say what the first request did, its invoice is looked for instead. Finding none shows that it
+     * made none only then: any other conflict may be the first request still running.
+     *
+     * @param  array{key: string, mode: string, time: int, sent: int, replaced: string, body: string}  $attempt
+     * @return array<string, mixed>|null
+     *
+     * @throws ApiException when VeliraPay could not be reached, refused the key or failed, so the request is sent again next time.
+     */
+    private function resend(WC_Order $order, Client $client, array $attempt): ?array
+    {
+        WooCommerceOrder::markInvoiceAttemptSent($order);
+
+        try {
+            return $this->send($client, $attempt['body'], $attempt['key']);
+        } catch (ApiException $exception) {
+            if ($exception->status === 422) {
+                return null;
+            }
+
+            if (! $exception->isConflict()) {
+                throw $exception;
+            }
+
+            $invoice = $this->earlierInvoice($order, $client, $attempt);
+
+            if ($invoice === null && ! $exception->outcomeUnknown()) {
+                throw self::undecided();
+            }
+
+            return $invoice;
+        }
+    }
+
+    /**
+     * Get a hash of who an invoice is made out to: the customer's name and email and their billing details, as the order gives them.
+     *
+     * @param  array<array-key, mixed>  $billing
+     */
+    private static function customerHash(string $name, string $email, array $billing): string
+    {
+        return sha1((string) wp_json_encode([$name, $email, $billing]));
     }
 
     /**
@@ -676,7 +867,7 @@ final class Gateway extends WC_Payment_Gateway
         }
 
         foreach (array_keys($exception->errors) as $field) {
-            if (! in_array($field, ['customer_business_name', 'customer_tax_id', 'customer_address'], true) && ! str_starts_with($field, 'customer_address.')) {
+            if (! in_array($field, self::BILLING_FIELDS, true) && ! str_starts_with($field, 'customer_address.')) {
                 return false;
             }
         }
@@ -769,38 +960,45 @@ final class Gateway extends WC_Payment_Gateway
     }
 
     /**
-     * Create the invoice, waiting out the same checkout submitted twice, whose first request still holds the key.
-     *
-     * When VeliraPay cannot say whether an earlier request under the key made its invoice, it keeps the key for a day. The
-     * invoice that request may have made is then looked for among the open ones and taken as the order's; only when
-     * VeliraPay has none does the checkout go on under a second key, so an order never gets two.
+     * Ask VeliraPay for the order's invoice in a new attempt, recorded on the order before it is sent, so that a checkout
+     * retried after an answer that never came back sends exactly this request again rather than another one.
      *
      * @param  array<string, mixed>  $params
      * @return array<string, mixed>
      *
      * @throws ApiException
      */
-    private function createInvoice(Client $client, array $params, string $key): array
+    private function createInvoice(WC_Order $order, Client $client, array $params, string $replaced): array
     {
-        for ($attempt = 1; ; $attempt++) {
+        $attempt = WooCommerceOrder::startInvoiceAttempt($order, $this->mode(), $replaced, Client::encode($params));
+
+        try {
+            return $this->send($client, $attempt['body'], $attempt['key']);
+        } catch (ApiException $exception) {
+            // Refused for what it asked, so VeliraPay made nothing and the next attempt asks in its own way.
+            if ($exception->status === 422) {
+                WooCommerceOrder::forgetInvoiceAttempt($order);
+            }
+
+            throw $exception;
+        }
+    }
+
+    /**
+     * Send a request to create an invoice, waiting out the same checkout submitted twice, whose first request still holds the key.
+     *
+     * @param  string  $body  The request's JSON, sent byte for byte, since VeliraPay only answers a key with the invoice it made for the same bytes.
+     * @return array<string, mixed>
+     *
+     * @throws ApiException
+     */
+    private function send(Client $client, string $body, string $key): array
+    {
+        for ($try = 1; ; $try++) {
             try {
-                return $client->createInvoice($params, $key);
+                return $client->createInvoice($body, $key);
             } catch (ApiException $exception) {
-                if ($exception->outcomeUnknown()) {
-                    $earlier = $this->earlierInvoice($client, $params);
-
-                    if ($earlier !== null) {
-                        return $earlier;
-                    }
-
-                    if (str_ends_with($key, self::SECOND_KEY)) {
-                        throw $exception;
-                    }
-
-                    return $this->createInvoice($client, $params, $key.self::SECOND_KEY);
-                }
-
-                if (! $exception->isConflict() || $attempt >= 3) {
+                if (! $exception->isConflict() || $exception->outcomeUnknown() || $try >= 3) {
                     throw $exception;
                 }
 
@@ -810,65 +1008,104 @@ final class Gateway extends WC_Payment_Gateway
     }
 
     /**
-     * Find the invoice an earlier request with these details made, paid since or still open, or null when VeliraPay has none.
+     * Find the invoice an unanswered request made, paid since or still open, among the account's invoices, or null when
+     * none fits it.
      *
-     * It is told by what names the order, its return addresses and its memo, beside the amount and the currency.
-     *
-     * @param  array<string, mixed>  $params  The details the invoice was asked for with.
+     * @param  array{key: string, mode: string, time: int, sent: int, replaced: string, body: string}  $attempt
      * @return array<string, mixed>|null
      *
-     * @throws ApiException when the invoices could not be read, or more than one open one fits, so that nothing is created on a guess.
+     * @throws ApiException when the invoices could not be read, more than one fits, or none fits within the pages read, so that nothing is created on a guess.
      */
-    private function earlierInvoice(Client $client, array $params): ?array
+    private function earlierInvoice(WC_Order $order, Client $client, array $attempt): ?array
     {
-        // What VeliraPay sends back is sanitized as it is decoded, so the details are compared the way they come back.
-        $sent = Payload::sanitize($params);
-        $term = $sent['customer_email'] ?? $sent['customer_name'] ?? '';
-        $term = is_string($term) ? $term : '';
+        [$found, $complete] = $this->invoicesFitting($order, $client, $attempt);
 
-        $isTheOrders = static function (array $invoice, string $status) use ($sent): bool {
-            foreach (['amount', 'currency', 'memo', 'success_url', 'cancel_url'] as $field) {
-                if (($invoice[$field] ?? null) !== ($sent[$field] ?? null)) {
-                    return false;
-                }
-            }
-
-            return ($invoice['status'] ?? null) === $status;
-        };
-
-        // One that was paid since stands for the order: a second invoice would ask the customer to pay again.
-        foreach ($client->paidInvoicesMatching($term) as $invoice) {
-            if ($isTheOrders($invoice, 'paid')) {
-                /** @var array<string, mixed> $invoice */
-                return $invoice;
-            }
+        if (count($found) > 1 || ($found === [] && ! $complete)) {
+            throw self::undecided();
         }
 
-        $listed = $client->openInvoicesMatching($term);
-
-        $found = array_values(array_filter($listed, static fn (array $invoice): bool => $isTheOrders($invoice, 'open')));
-
-        if (count($found) > 1 || ($found === [] && count($listed) >= Client::LISTED)) {
-            throw new ApiException(esc_html__('VeliraPay may already hold an invoice for this order and it could not be told apart. Check the open invoices in the VeliraPay dashboard before the customer tries again.', 'velirapay-for-woocommerce'), 409);
-        }
-
-        /** @var array<string, mixed>|null $earlier */
-        $earlier = $found[0] ?? null;
-
-        return $earlier;
+        return $found[0] ?? null;
     }
 
     /**
-     * Void an invoice the order has outgrown, returning false when it must be kept because a payment to it is on its way.
+     * Get the open and paid invoices among the account's that fit an unanswered request, and whether every invoice that
+     * could fit it was read.
+     *
+     * The invoices are read without a status, so one paid while they are read is not missed, a page of a hundred at a
+     * time. The request's own body tells its invoice: the customer it was searched by, the amount and currency, the memo
+     * and the return addresses. An invoice the order already knows is never it.
+     *
+     * @param  array{key: string, mode: string, time: int, sent: int, replaced: string, body: string}  $attempt
+     * @return array{0: list<array{id: non-empty-string, status: 'open'|'paid', ...<string, mixed>}>, 1: bool}
+     *
+     * @throws ApiException when the invoices could not be read.
+     */
+    private function invoicesFitting(WC_Order $order, Client $client, array $attempt): array
+    {
+        // What VeliraPay sends back is sanitized as it is decoded, so the details are compared the way they come back.
+        $sent = Payload::sanitize(self::decoded($attempt['body']));
+        $term = $sent['customer_email'] ?? $sent['customer_name'] ?? '';
+        $known = [WooCommerceOrder::invoiceCodeOf($order), ...WooCommerceOrder::supersededInvoiceCodesOf($order)];
+        $found = [];
+        $complete = false;
+
+        for ($page = 1; $page <= self::LOOKUP_PAGES && ! $complete; $page++) {
+            $listed = $client->invoicesMatching(is_string($term) ? $term : '', $page);
+            $complete = count($listed) < Client::LISTED;
+
+            foreach ($listed as $invoice) {
+                foreach (['amount', 'currency', 'memo', 'success_url', 'cancel_url'] as $field) {
+                    if (($invoice[$field] ?? null) !== ($sent[$field] ?? null)) {
+                        continue 2;
+                    }
+                }
+
+                $code = $invoice['id'] ?? null;
+                $status = $invoice['status'] ?? null;
+
+                if (is_string($code) && $code !== '' && ($status === 'open' || $status === 'paid') && ! in_array($code, $known, true)) {
+                    /** @var array{id: non-empty-string, status: 'open'|'paid', ...<string, mixed>} $invoice */
+                    $found[] = $invoice;
+                }
+            }
+        }
+
+        return [$found, $complete];
+    }
+
+    /**
+     * Get what stops a checkout while what an unanswered request to create its invoice did cannot be told.
+     */
+    private static function undecided(): ApiException
+    {
+        return new ApiException(esc_html__('VeliraPay may already hold an invoice for this order and it could not be told apart. Check the open invoices in the VeliraPay dashboard before the customer tries again.', 'velirapay-for-woocommerce'), 409);
+    }
+
+    /**
+     * Decode a request body sent as JSON.
+     *
+     * @return array<array-key, mixed>
+     */
+    private static function decoded(string $body): array
+    {
+        $decoded = json_decode($body, true);
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    /**
+     * Void an invoice the order has outgrown, in its amount or in who it is made out to, returning false when it must be
+     * kept because a payment to it is on its way.
      *
      * It is set aside first, since VeliraPay announces the void at once, before the new invoice is remembered; one that
      * could not be voided is the order's own again. Once voided it stays aside, even if no new invoice can be created.
      *
      * @param  array<string, mixed>  $invoice  The invoice as the API last described it.
+     * @param  bool  $sameAmount  Whether only the customer's details changed, the amount and currency still matching.
      *
      * @throws ApiException when it could not be voided for another reason, so it is not left payable beside a new one.
      */
-    private function voidOutdated(Client $client, WC_Order $order, string $code, array $invoice): bool
+    private function voidOutdated(Client $client, WC_Order $order, string $code, array $invoice, bool $sameAmount): bool
     {
         WooCommerceOrder::setInvoiceAside($order, $code);
 
@@ -884,12 +1121,18 @@ final class Gateway extends WC_Payment_Gateway
             }
         }
 
-        $order->add_order_note(sprintf(
-            /* translators: 1: invoice code, 2: order total and currency */
-            __('The order now comes to %2$s, but VeliraPay invoice %1$s already has a payment on its way, so it was kept rather than replaced. Check the amount once it is paid.', 'velirapay-for-woocommerce'),
-            $code,
-            wc_format_decimal($order->get_total(), 2).' '.$order->get_currency(),
-        ));
+        $order->add_order_note($sameAmount
+            ? sprintf(
+                /* translators: %s: invoice code */
+                __('The customer\'s details on the order changed, but VeliraPay invoice %s already has a payment on its way, so it was kept with the details it was made out to.', 'velirapay-for-woocommerce'),
+                $code,
+            )
+            : sprintf(
+                /* translators: 1: invoice code, 2: order total and currency */
+                __('The order now comes to %2$s, but VeliraPay invoice %1$s already has a payment on its way, so it was kept rather than replaced. Check the amount once it is paid.', 'velirapay-for-woocommerce'),
+                $code,
+                wc_format_decimal($order->get_total(), 2).' '.$order->get_currency(),
+            ));
 
         return false;
     }
