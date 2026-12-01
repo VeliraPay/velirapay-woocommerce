@@ -1,0 +1,97 @@
+{
+    "id": "00000000-0000-4000-8000-000000000001",
+    "event_id": "00000000-0000-4000-8000-000000000002",
+    "event": "charge.created",
+    "mode": "live",
+    "created_at": "2026-11-20T12:00:00.000000Z",
+    "data": {
+        "charge": {
+            "code": "charge000001",
+            "status": "paid",
+            "fiat_amount": "120.00",
+            "fiat_currency": "USD",
+            "coupon": "WELCOME20",
+            "discount_amount": "30.00",
+            "asset": "BTC",
+            "asset_amount": "0.002000000000000000",
+            "network_surcharge": "0.000010000000000000",
+            "processing_terms": {
+                "percent": "0.25",
+                "max_forwarding_percent": 10
+            },
+            "switched_from": {
+                "asset": "TRX",
+                "asset_amount": "400.000000000000000000",
+                "exchange_rate": "0.300000000000000000",
+                "switched_at": "2026-11-20T12:00:00.000000Z"
+            },
+            "received_amount": "0.001900000000000000",
+            "remaining_amount": "0.000100000000000000",
+            "overpaid": false,
+            "refunded_amount": "0.000900000000000000",
+            "exchange_rate": "60000.000000000000000000",
+            "deposit_address": "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
+            "transactions": [
+                {
+                    "txid": "f4184fc596403b9d638783cf57adfe4c75c605f6356fbc91338530e9831e9e16",
+                    "amount": "0.001900000000000000",
+                    "confirmations": 3,
+                    "required_confirmations": 2,
+                    "credited": true,
+                    "explorer_url": "https://mempool.space/tx/f4184fc596403b9d638783cf57adfe4c75c605f6356fbc91338530e9831e9e16",
+                    "seen_at": "2026-11-20T12:00:00.000000Z"
+                }
+            ],
+            "customer_email": "grace@hopper.example",
+            "customer_name": "Grace Hopper",
+            "customer": {
+                "email": "grace@hopper.example",
+                "name": "Grace Hopper",
+                "business_name": "Hopper Labs Ltd",
+                "tax_id": "GB987654321",
+                "address": {
+                    "line1": "2 Harbour Road",
+                    "line2": "Unit 4",
+                    "city": "Bristol",
+                    "postal_code": "BS1 5AA",
+                    "state": "Bristol",
+                    "country": "GB"
+                },
+                "ip_address": "203.0.113.42",
+                "ip_country": "GB",
+                "ip_asn": 24940,
+                "ip_network": "Hetzner Online GmbH (AS24940)",
+                "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
+                "reference": "customer-42",
+                "phone": "+447700900123",
+                "country": "GB",
+                "metadata": {
+                    "vip": true
+                }
+            },
+            "custom_fields": [
+                {
+                    "label": "Username",
+                    "value": "grace",
+                    "type": "text"
+                }
+            ],
+            "description": "Annual plan for Hopper Labs",
+            "metadata": {
+                "order_id": "1042"
+            },
+            "payment_link": {
+                "code": "link00000001",
+                "title": "Annual plan"
+            },
+            "invoice": {
+                "code": "invoice00001",
+                "number": "ACME-0001"
+            },
+            "created_at": "2026-11-20T12:00:00.000000Z",
+            "expires_at": "2026-11-20T12:00:00.000000Z",
+            "paid_at": "2026-11-20T12:00:00.000000Z",
+            "accepted_at": "2026-11-20T12:00:00.000000Z"
+        }
+    }
+}

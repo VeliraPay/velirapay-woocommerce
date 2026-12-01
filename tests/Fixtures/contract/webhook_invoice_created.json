@@ -1,0 +1,72 @@
+{
+    "id": "00000000-0000-4000-8000-000000000001",
+    "event_id": "00000000-0000-4000-8000-000000000002",
+    "event": "invoice.created",
+    "mode": "live",
+    "created_at": "2026-11-20T12:00:00.000000Z",
+    "data": {
+        "invoice": {
+            "code": "invoice00001",
+            "number": "ACME-0001",
+            "status": "paid",
+            "amount": "207.00",
+            "currency": "USD",
+            "subtotal": "200.00",
+            "discount": "20.00",
+            "discount_percent": "10.00",
+            "tax": "27.00",
+            "items": [
+                {
+                    "description": "Consulting",
+                    "quantity": "1.5",
+                    "unit_amount": "100.00",
+                    "tax_rate": "20.00",
+                    "total": "150.00"
+                },
+                {
+                    "description": "Support",
+                    "quantity": "1",
+                    "unit_amount": "50.00",
+                    "tax_rate": null,
+                    "total": "50.00"
+                }
+            ],
+            "customer_name": "Grace Hopper",
+            "customer_email": "grace@hopper.example",
+            "customer_business_name": "Hopper Labs Ltd",
+            "customer_tax_id": "GB987654321",
+            "customer_address": {
+                "line1": "2 Harbour Road",
+                "line2": "Unit 4",
+                "city": "Bristol",
+                "postal_code": "BS1 5AA",
+                "state": "Bristol",
+                "country": "GB"
+            },
+            "collect_billing_details": true,
+            "memo": "Thank you for your business.",
+            "due_at": "2026-11-27",
+            "expires_at": "2026-11-20T12:00:00.000000Z",
+            "overdue": false,
+            "hosted_url": "https://velirapay.com/i/invoice00001",
+            "document_url": "https://velirapay.com/i/invoice00001/document",
+            "success_url": "https://acme.example/paid",
+            "cancel_url": "https://acme.example/invoices",
+            "success_message": "Paid, thank you.",
+            "charges": [
+                {
+                    "code": "charge000001",
+                    "status": "paid",
+                    "asset": "BTC",
+                    "paid_at": "2026-11-20T12:00:00.000000Z",
+                    "accepted_at": "2026-11-20T12:00:00.000000Z"
+                }
+            ],
+            "sent_at": "2026-11-20T12:00:00.000000Z",
+            "viewed_at": "2026-11-20T12:00:00.000000Z",
+            "paid_at": "2026-11-20T12:00:00.000000Z",
+            "voided_at": null,
+            "created_at": "2026-11-20T12:00:00.000000Z"
+        }
+    }
+}
