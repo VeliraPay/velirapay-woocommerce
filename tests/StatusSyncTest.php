@@ -146,11 +146,13 @@ final class StatusSyncTest extends TestCase
 
         $sync->applyEvent($order, 'charge.created', ['charge' => self::charge('pending', ['asset' => 'USDT_TRON', 'asset_amount' => '52.400000'])]);
         $sync->applyEvent($order, 'charge.created', ['charge' => self::charge('pending', ['asset' => 'ETH_BASE', 'asset_amount' => '0.0151'])]);
+        $sync->applyEvent($order, 'charge.created', ['charge' => self::charge('pending', ['asset' => 'USDC_SOLANA', 'asset_amount' => '25.000000'])]);
         $sync->applyEvent($order, 'charge.created', ['charge' => self::charge('pending', ['asset' => 'NEWCOIN', 'asset_amount' => '3'])]);
 
         $this->assertSame([
             'The customer chose USDT (Tron) on VeliraPay: 52.4 USDT (Tron) due at the locked rate (charge k3v9x2m7q8wz).',
             'The customer chose ETH (Base) on VeliraPay: 0.0151 ETH (Base) due at the locked rate (charge k3v9x2m7q8wz).',
+            'The customer chose USDC (Solana) on VeliraPay: 25 USDC (Solana) due at the locked rate (charge k3v9x2m7q8wz).',
             'The customer chose NEWCOIN on VeliraPay: 3 NEWCOIN due at the locked rate (charge k3v9x2m7q8wz).',
         ], $order->notes);
     }

@@ -44,6 +44,8 @@ final class StatusSync
         'ETH_ARBITRUM' => 'ETH (Arbitrum One)',
         'USDT_POLYGON' => 'USDT (Polygon)',
         'USDC_POLYGON' => 'USDC (Polygon)',
+        'USDT_SOLANA' => 'USDT (Solana)',
+        'USDC_SOLANA' => 'USDC (Solana)',
     ];
 
     /**

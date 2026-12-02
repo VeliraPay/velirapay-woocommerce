@@ -65,7 +65,7 @@ Yes. VeliraPay takes no payment under the currency's lowest price, about half a 
 
 = Which coins can customers pay in? =
 
-Every coin your VeliraPay account takes, which needs a payout address for its network under Payment settings in the dashboard. USDT and USDC on Ethereum start at 10 of the token, so a smaller order simply does not offer them. See https://velirapay.com/docs/assets for the list.
+Every coin your VeliraPay account takes, which needs a payout address for its network under Payment settings in the dashboard. USDT and USDC on Ethereum start where the day's gas to pay them out stays within 10% of the payment, never above 10 of the token, so a smaller order may not offer them. See https://velirapay.com/docs/assets for the list.
 
 = Does the invoice carry the customer's billing address and VAT number? =
 
@@ -114,6 +114,7 @@ By hand. Send the coins back from your wallet and record the refund in the Velir
 * A webhook in the other mode than the order's invoice is ignored, so a test-mode delivery can no longer complete a live order.
 * A customer who corrects their name, email or billing details before paying gets a new invoice made out to them, the old one voided.
 * An order no longer gets a second invoice when the answer to its first request was lost, and an invoice made for an abandoned checkout is voided when the order is cancelled.
+* Order notes name USDT and USDC on Solana by their network, as for every other token.
 
 = 0.4.11 =
 * The VeliraPay invoice carries the order's billing company, address and VAT number, printed under "Billed to" on the invoice and the customer's receipt. The VAT number comes from the common VAT plugins' order meta, or from the new velirapay_customer_tax_id filter.
