@@ -2,7 +2,7 @@
 
 All notable changes to this plugin are documented here. It follows [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 0.4.12 - 2026-12-02
 
 - A live order goes on being settled after the store is switched to test mode, as long as the live API key and webhook secret stay saved: its webhooks are applied instead of ignored, and the hourly poll, the order-received page, "Check VeliraPay status" and the "Hold stock" timer read its invoice with the live key. The timer used to read it with the test key, be told it did not exist and cancel the order, paid or not. A test order is never completed once the store is back in live mode: its `invoice.paid` and "Check VeliraPay status" only add a note, and polling skips it. Orders placed before 0.4.10, whose mode was not kept, are read with the current mode's key, as before.
 - A delivery whose mode is not the one its order's invoice was made in is ignored, so whoever holds the test webhook secret can no longer complete a live order placed since 0.4.10, which keeps its invoice's mode, while the store is in test mode.

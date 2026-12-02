@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 8.1
 WC requires at least: 8.3
 WC tested up to: 11.3
-Stable tag: 0.4.11
+Stable tag: 0.4.12
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -108,6 +108,12 @@ From WordPress.org: WordPress offers each new version on its Plugins and Updates
 By hand. Send the coins back from your wallet and record the refund in the VeliraPay dashboard; the plugin adds a note to the order.
 
 == Changelog ==
+
+= 0.4.12 =
+* A live order goes on being settled after the store is switched to test mode, as long as the live API key and webhook secret stay saved, and the "Hold stock" timer no longer cancels it as unknown.
+* A webhook in the other mode than the order's invoice is ignored, so a test-mode delivery can no longer complete a live order.
+* A customer who corrects their name, email or billing details before paying gets a new invoice made out to them, the old one voided.
+* An order no longer gets a second invoice when the answer to its first request was lost, and an invoice made for an abandoned checkout is voided when the order is cancelled.
 
 = 0.4.11 =
 * The VeliraPay invoice carries the order's billing company, address and VAT number, printed under "Billed to" on the invoice and the customer's receipt. The VAT number comes from the common VAT plugins' order meta, or from the new velirapay_customer_tax_id filter.
