@@ -2,6 +2,10 @@
 
 All notable changes to this plugin are documented here. It follows [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- The README says how long VeliraPay waits before it forgets a transfer the chain no longer knows, which sends an order held for it back to waiting for payment: 30 minutes for one that never got into a block, but a day for one that had confirmations, as after a reorganisation, while the order stays on hold. Nothing changes in the plugin.
+
 ## 0.4.12 - 2026-12-02
 
 - A live order goes on being settled after the store is switched to test mode, as long as the live API key and webhook secret stay saved: its webhooks are applied instead of ignored, and the hourly poll, the order-received page, "Check VeliraPay status" and the "Hold stock" timer read its invoice with the live key. The timer used to read it with the test key, be told it did not exist and cancel the order, paid or not. A test order is never completed once the store is back in live mode: its `invoice.paid` and "Check VeliraPay status" only add a note, and polling skips it. Orders placed before 0.4.10, whose mode was not kept, are read with the current mode's key, as before.
