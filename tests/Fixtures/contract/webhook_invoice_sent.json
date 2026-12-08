@@ -44,6 +44,7 @@
                 "country": "GB"
             },
             "collect_billing_details": true,
+            "processing_fee_paid_by": "customer",
             "memo": "Thank you for your business.",
             "due_at": "2026-11-27",
             "expires_at": "2026-11-20T12:00:00.000000Z",
