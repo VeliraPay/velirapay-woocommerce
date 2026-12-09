@@ -5,6 +5,7 @@ All notable changes to this plugin are documented here. It follows [Semantic Ver
 ## Unreleased
 
 - The README says how long VeliraPay waits before it forgets a transfer the chain no longer knows, which sends an order held for it back to waiting for payment: 30 minutes for one that never got into a block, but a day for one that had confirmations, as after a reorganisation, while the order stays on hold. Nothing changes in the plugin.
+- The README names Zcash among the networks offered in live mode only, which the test hosted page leaves out. Nothing changes in the plugin.
 
 ## 0.4.12 - 2026-12-02
 
