@@ -179,7 +179,7 @@ final class Gateway extends WC_Payment_Gateway
     public function generate_velirapay_webhook_url_html(string $key, array $data): string
     {
         $title = is_string($data['title'] ?? null) ? $data['title'] : '';
-        $events = ['invoice.paid', 'invoice.voided', 'charge.payment_detected', 'charge.underpaid', 'charge.expired', 'charge.late_payment', 'charge.refunded'];
+        $events = ['invoice.paid', 'invoice.voided', 'charge.payment_detected', 'charge.underpaid', 'charge.expired', 'charge.canceled', 'charge.late_payment', 'charge.refunded'];
 
         $steps = [
             __('Switch the VeliraPay dashboard to the mode you are setting up, live or test, and open Developers → Webhooks.', 'velirapay-for-woocommerce'),

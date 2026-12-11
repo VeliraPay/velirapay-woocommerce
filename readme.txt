@@ -21,7 +21,7 @@ When a customer picks it, the order becomes a VeliraPay invoice for the order to
 * Every coin VeliraPay takes, chosen by the customer at the moment of payment.
 * Orders priced in USD, EUR, GBP, CAD, AUD, CHF or TRY, the store's own currency.
 * Webhooks checked against the endpoint's signing secret, each event applied once, with the store's test and live modes kept apart.
-* A fallback that polls VeliraPay on the order-received page, from an order action, and every hour, so a missed webhook never leaves a paid order pending.
+* A fallback that checks the invoice on the order-received page, from an order action, and every hour for pending and on-hold orders younger than three days.
 * Order notes for everything VeliraPay reports: payments seen on chain, underpayments, expired quotes, late payments and refunds.
 * High-Performance Order Storage and block checkout support.
 
@@ -47,7 +47,7 @@ The plugin calls no other service.
 1. Under Plugins → Add New Plugin, search for "VeliraPay for WooCommerce", install it and activate it. WooCommerce 8.3 or later must be active.
 2. In the VeliraPay dashboard, under Developers → API keys, create an API key. The plugin only creates, reads and voids invoices, so a restricted key with Read invoices and Create invoices is all it needs. A key the store already uses can be restricted the same way with the pencil next to it on that page, with no need to paste it again.
 3. Go to WooCommerce → Settings → Payments → VeliraPay and paste the key into the live or test field. A new key is checked with VeliraPay when you save, and a key VeliraPay refuses later, at checkout or while polling, is reported in a notice on the Plugins screen and WooCommerce's settings and order lists.
-4. Under Developers → Webhooks in the dashboard, add an endpoint with the webhook URL shown on the settings page (VeliraPay only delivers to an https:// address on port 443 that answers within 15 seconds without redirecting) and tick the invoice.paid, invoice.voided, charge.payment_detected, charge.underpaid, charge.expired, charge.late_payment and charge.refunded events. Copy its signing secret into the settings page.
+4. Under Developers → Webhooks in the dashboard, add an endpoint with the webhook URL shown on the settings page (VeliraPay only delivers to an https:// address on port 443 that answers within 15 seconds without redirecting) and tick the invoice.paid, invoice.voided, charge.payment_detected, charge.underpaid, charge.expired, charge.canceled, charge.late_payment and charge.refunded events. Copy its signing secret into the settings page.
 5. Enable the gateway and save.
 6. Back on the endpoint's page in the dashboard, press Verify. The plugin answers the challenge VeliraPay sends, and the endpoint receives nothing until it has.
 
@@ -81,7 +81,7 @@ Cancelling an order voids its invoice, so the hosted page no longer takes paymen
 
 = What if the customer pays too little, or too late? =
 
-The order goes "On hold" with a note. The customer can still send the rest of a short payment on the invoice page, which completes the order as usual. A short payment you accept in the VeliraPay dashboard, or a late one, which has to be accepted there whether you keep it or refund it, leaves the order on hold rather than marking it paid: move it to "Processing" to fulfil it, or cancel it once the payment is refunded. The plugin reads this from the paid invoice itself, where VeliraPay says when a payment was accepted, so it holds whichever events the webhook endpoint is subscribed to.
+The order goes "On hold" with a note. The customer can send the rest of a short payment while the rate is locked. A top-up seen before the lock ends or mined no later than one hour afterwards counts on time. Later top-ups need your acceptance in the VeliraPay dashboard. Accepting a short or late payment leaves the order on hold. Move it to "Processing" to fulfil it, or cancel it once the payment is refunded. The plugin reads the acceptance time from the paid invoice, including when it polls for updates.
 
 = What if a webhook never arrives? =
 

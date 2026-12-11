@@ -237,7 +237,7 @@ final class StatusSyncTest extends TestCase
         (new StatusSync)->applyEvent($order, 'charge.underpaid', ['charge' => self::charge('underpaid', ['received_amount' => '0.002000000000000000'])]);
 
         $this->assertSame('on-hold', $order->status);
-        $this->assertSame(['Underpaid: 0.002 of 0.0025 BTC received (charge k3v9x2m7q8wz). The customer can send the rest on the invoice page; if you accept the short payment in the VeliraPay dashboard instead, this order stays on hold for you to fulfil or cancel.'], $order->notes);
+        $this->assertSame(['Underpaid: 0.002 of 0.0025 BTC received (charge k3v9x2m7q8wz). The customer can send the rest while the rate is locked. If you accept a short or late payment in the VeliraPay dashboard, this order stays on hold for you to fulfil or cancel.'], $order->notes);
     }
 
     /**
@@ -321,7 +321,7 @@ final class StatusSyncTest extends TestCase
         (new StatusSync)->applyEvent($order, 'charge.underpaid', ['charge' => self::charge('underpaid', ['received_amount' => '0.002000000000000000'])]);
 
         $this->assertSame('cancelled', $order->status);
-        $this->assertSame(['Underpaid: 0.002 of 0.0025 BTC received (charge k3v9x2m7q8wz). The customer can still send the rest on the invoice page, which completes this cancelled order; if you accept the short payment in the VeliraPay dashboard instead, which you also have to do before refunding it, the order comes back on hold. Either way WooCommerce takes its stock again.'], $order->notes);
+        $this->assertSame(['Underpaid: 0.002 of 0.0025 BTC received (charge k3v9x2m7q8wz). A top-up in time completes this cancelled order. Accepting a short or late payment in the VeliraPay dashboard, as required before a refund, brings it back on hold. Either way WooCommerce takes its stock again.'], $order->notes);
     }
 
     public function test_an_invoice_paid_by_accepting_a_late_payment_holds_the_order_instead_of_completing_it(): void

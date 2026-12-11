@@ -92,7 +92,7 @@ final class StatusSync
             'charge.underpaid' => $this->hold($order, self::comesBack($order)
                 ? sprintf(
                     /* translators: 1: amount received, 2: amount due, 3: coin, 4: charge code */
-                    __('Underpaid: %1$s of %2$s %3$s received (charge %4$s). The customer can still send the rest on the invoice page, which completes this cancelled order; if you accept the short payment in the VeliraPay dashboard instead, which you also have to do before refunding it, the order comes back on hold. Either way WooCommerce takes its stock again.', 'velirapay-for-woocommerce'),
+                    __('Underpaid: %1$s of %2$s %3$s received (charge %4$s). A top-up in time completes this cancelled order. Accepting a short or late payment in the VeliraPay dashboard, as required before a refund, brings it back on hold. Either way WooCommerce takes its stock again.', 'velirapay-for-woocommerce'),
                     $received,
                     $due,
                     $asset,
@@ -100,7 +100,7 @@ final class StatusSync
                 )
                 : sprintf(
                     /* translators: 1: amount received, 2: amount due, 3: coin, 4: charge code */
-                    __('Underpaid: %1$s of %2$s %3$s received (charge %4$s). The customer can send the rest on the invoice page; if you accept the short payment in the VeliraPay dashboard instead, this order stays on hold for you to fulfil or cancel.', 'velirapay-for-woocommerce'),
+                    __('Underpaid: %1$s of %2$s %3$s received (charge %4$s). The customer can send the rest while the rate is locked. If you accept a short or late payment in the VeliraPay dashboard, this order stays on hold for you to fulfil or cancel.', 'velirapay-for-woocommerce'),
                     $received,
                     $due,
                     $asset,

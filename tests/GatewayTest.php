@@ -624,6 +624,14 @@ final class GatewayTest extends TestCase
         $this->assertStringNotContainsString('VeliraPay only sends webhooks to https:// addresses on port 443', $secure);
     }
 
+    public function test_the_setup_instructions_include_both_events_that_can_release_a_hold(): void
+    {
+        $instructions = $this->gateway()->generate_velirapay_webhook_url_html('webhook_url', ['title' => 'Webhook URL']);
+
+        $this->assertStringContainsString('charge.expired', $instructions);
+        $this->assertStringContainsString('charge.canceled', $instructions);
+    }
+
     public function test_the_method_is_not_offered_below_the_lowest_price_of_the_currency(): void
     {
         $this->answerAssets([['id' => 'BTC', 'accepted' => true, 'minimum_price' => '0.50']]);
