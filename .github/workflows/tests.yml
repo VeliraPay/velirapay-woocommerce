@@ -32,8 +32,11 @@ jobs:
           tools: composer:v2
           coverage: none
 
+      # The test jobs never run Pint, and its releases without the file-write advisory need PHP 8.3.
       - name: Install dependencies
-        run: composer update --prefer-dist --no-interaction --no-progress
+        run: |
+          composer remove laravel/pint --dev --no-update --no-interaction
+          composer update --prefer-dist --no-interaction --no-progress
 
       - name: Lint
         run: find velirapay-woocommerce.php src tests -name '*.php' -print0 | xargs -0 -n 1 php -l
