@@ -2,8 +2,9 @@
 
 All notable changes to this plugin are documented here. It follows [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 0.4.13 - 2026-12-13
 
+- A `charge.payment_detected` that arrives after the `charge.expired` or `charge.canceled` saying nothing is left at its charge, as when deliveries arrive out of order, no longer puts the order on hold for a payment that is not coming. A detection for another charge of the same order still holds it.
 - The settings page, the README and the WordPress.org page list `charge.canceled` among the events to tick, since a canceled charge with no transfer left sends an order held for that transfer back to waiting for payment, as `charge.expired` does.
 - An underpayment's note says the customer can send the rest while the rate is locked, as VeliraPay counts a top-up on time when it is seen before the lock ends or mined no later than an hour after it, and that accepting a short or late payment in the dashboard keeps the order on hold.
 - The README says how long VeliraPay waits before it forgets a transfer the chain no longer knows, which sends an order held for it back to waiting for payment: 30 minutes for one that never got into a block, but a day for one that had confirmations, as after a reorganisation, while the order stays on hold. Nothing changes in the plugin.

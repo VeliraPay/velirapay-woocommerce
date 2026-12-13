@@ -27,7 +27,7 @@ final class Plugin
     /**
      * The plugin's version, as in its header.
      */
-    public const VERSION = '0.4.12';
+    public const VERSION = '0.4.13';
 
     /**
      * The WP-Cron hook that polls pending orders.
