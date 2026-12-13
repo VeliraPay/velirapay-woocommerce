@@ -68,6 +68,10 @@ final class StatusSync
         $seen = self::amount($transfer['amount'] ?? $charge['asset_amount'] ?? null);
 
         if ($code !== '') {
+            if ($event === 'charge.payment_detected' && $order->hasHandledEvent('closed-empty:'.$code)) {
+                return;
+            }
+
             $this->rememberCharge($order, $event, $code, $charge);
         }
 
@@ -369,6 +373,8 @@ final class StatusSync
         $transfers = is_array($charge['transactions'] ?? null) ? $charge['transactions'] : null;
 
         $marker = match (true) {
+            // An empty closure can arrive before the detection of a transfer that never confirmed.
+            in_array($event, ['charge.expired', 'charge.canceled'], true) && $transfers === [] => 'closed-empty:'.$code,
             // A charge that is closed, or short past its rate lock, becomes paid only when the merchant accepts it.
             $event === 'charge.late_payment' && ($charge['status'] ?? null) !== 'paid' => 'late:'.$code,
             // A test-mode simulation tops a charge up without announcing the transfer, so it says nothing either way.

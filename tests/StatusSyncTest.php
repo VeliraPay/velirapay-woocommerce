@@ -196,6 +196,25 @@ final class StatusSyncTest extends TestCase
         $this->assertSame('The payment seen on chain for charge k3v9x2m7q8wz never confirmed, and the charge has closed, so the order is waiting for payment again: the customer can pay on the invoice page.', $order->notes[1]);
     }
 
+    #[DataProvider('closedCharges')]
+    public function test_a_delayed_detection_cannot_hold_an_order_after_the_charge_closed_empty(string $event, string $status): void
+    {
+        $order = new FakeOrder('pending');
+        $sync = new StatusSync;
+        $detected = ['charge' => self::charge('pending', ['transactions' => [self::transfer('t1', false)]]), 'transaction' => self::transfer('t1', false)];
+
+        $sync->applyEvent($order, $event, ['charge' => self::charge($status, ['transactions' => []])]);
+        $sync->applyEvent($order, 'charge.payment_detected', $detected);
+        $sync->applyInvoice($order, self::invoice('open', [['id' => 'k3v9x2m7q8wz', 'status' => $status, 'asset' => 'BTC']]));
+
+        $this->assertSame('pending', $order->status);
+        $this->assertCount(1, $order->notes);
+
+        $detected['charge']['code'] = 'z8x6c4v2b0nm';
+        $sync->applyEvent($order, 'charge.payment_detected', $detected);
+        $this->assertSame('on-hold', $order->status);
+    }
+
     public function test_a_charge_that_closed_with_a_late_payment_leaves_its_order_on_hold(): void
     {
         $order = new FakeOrder('pending');
