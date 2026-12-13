@@ -9,6 +9,7 @@ All notable changes to this plugin are documented here. It follows [Semantic Ver
 - An underpayment's note says the customer can send the rest while the rate is locked, as VeliraPay counts a top-up on time when it is seen before the lock ends or mined no later than an hour after it, and that accepting a short or late payment in the dashboard keeps the order on hold.
 - The README says how long VeliraPay waits before it forgets a transfer the chain no longer knows, which sends an order held for it back to waiting for payment: 30 minutes for one that never got into a block, but a day for one that had confirmations, as after a reorganisation, while the order stays on hold. Nothing changes in the plugin.
 - The README names Zcash among the networks offered in live mode only, which the test hosted page leaves out. Nothing changes in the plugin.
+- Tested up to WordPress 7.2, with WooCommerce 11.3.
 
 ## 0.4.12 - 2026-12-02
 

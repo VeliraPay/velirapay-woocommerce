@@ -2,7 +2,7 @@
 Contributors: velirapay
 Tags: crypto, bitcoin, ethereum, payments, woocommerce
 Requires at least: 6.4
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 8.1
 WC requires at least: 8.3
 WC tested up to: 11.3
@@ -113,6 +113,7 @@ By hand. Send the coins back from your wallet and record the refund in the Velir
 * A payment detection that arrives after its charge already expired or was canceled with nothing sent no longer puts the order on hold.
 * The settings page lists charge.canceled among the webhook events to tick.
 * An underpayment's order note says the customer can send the rest while the rate is locked.
+* Tested up to WordPress 7.2.
 
 = 0.4.12 =
 * A live order goes on being settled after the store is switched to test mode, as long as the live API key and webhook secret stay saved, and the "Hold stock" timer no longer cancels it as unknown.
