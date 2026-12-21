@@ -6,7 +6,7 @@ Tested up to: 7.2
 Requires PHP: 8.1
 WC requires at least: 8.3
 WC tested up to: 11.3
-Stable tag: 0.4.13
+Stable tag: 0.4.14
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -108,6 +108,14 @@ From WordPress.org: WordPress offers each new version on its Plugins and Updates
 By hand. Send the coins back from your wallet and record the refund in the VeliraPay dashboard; the plugin adds a note to the order.
 
 == Changelog ==
+
+= 0.4.14 =
+* An invoice VeliraPay answers with is checked before the order acts on it, so an incomplete answer never marks an order paid or cancelled.
+* A void refused because the invoice was paid or is being paid reads the invoice again: a paid one is applied, and one being paid stays the order's invoice.
+* The "Hold stock" timer keeps an order whose invoice holds a paid charge, and a young order when VeliraPay's answer cannot be read.
+* A webhook whose order WooCommerce could not save is answered with 503, so VeliraPay sends it again.
+* Late refund and payout deliveries no longer add misleading notes.
+* An API key saved in the other mode's field counts as no key, and VeliraPay is then not offered at checkout.
 
 = 0.4.13 =
 * A payment detection that arrives after its charge already expired or was canceled with nothing sent no longer puts the order on hold.

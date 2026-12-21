@@ -2,6 +2,16 @@
 
 All notable changes to this plugin are documented here. It follows [Semantic Versioning](https://semver.org).
 
+## 0.4.14 - 2026-12-21
+
+- An invoice VeliraPay answers with is checked before the order acts on it: one missing its id, its status, its hosted page, its total or, once paid, the charge that paid it stops the checkout or waits for the next check, rather than being taken for the order's invoice, paid or not.
+- A void VeliraPay refuses with 409 because the invoice was paid, already voided or is being paid makes the checkout and the hourly check read the invoice again: a paid one is applied to the order, a voided one stays set aside, and one being paid stays the order's invoice. When its state cannot be told, the checkout stops before making another invoice.
+- The "Hold stock" timer keeps an order whose invoice holds a paid charge until the invoice itself shows as paid, and keeps a young order when VeliraPay's answer cannot be read, as it does when VeliraPay cannot be reached.
+- An order whose payment WooCommerce could not save answers the webhook with 503, so VeliraPay sends it again, rather than marking the event as handled.
+- A refund note is not written again for a total already noted, so a delivery that arrives late never seems to lower it, and a `payout.sent` that arrives after its `payout.confirmed` adds no note.
+- Invoice totals are compared as exact cents, and an invoice found again after a lost answer is matched to its request by the customer's exact name and email too, VeliraPay's own trimming of spaces at their ends allowed for.
+- A live key saved in the test field, or a test key in the live field, counts as no key: VeliraPay is not offered at checkout and the WordPress admin warns that it has no key for the mode, rather than offering a checkout that cannot make an invoice. "Check VeliraPay status" leaves alone an order not paid with VeliraPay or without an invoice.
+
 ## 0.4.13 - 2026-12-13
 
 - A `charge.payment_detected` that arrives after the `charge.expired` or `charge.canceled` saying nothing is left at its charge, as when deliveries arrive out of order, no longer puts the order on hold for a payment that is not coming. A detection for another charge of the same order still holds it.
