@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace VeliraPay\WooCommerce\Tests;
 
 use Closure;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use VeliraPay\WooCommerce\Gateway;
@@ -218,6 +219,66 @@ final class OneInvoicePerOrderTest extends TestCase
         $this->assertTrue($this->order->is_paid());
     }
 
+    public function test_a_paid_invoice_recovered_without_a_trailing_zero_is_not_replaced(): void
+    {
+        $this->lose = 'server';
+        $this->gateway->process_payment(1042);
+        $this->pay(0);
+        $this->invoices[0]['amount'] = '49.9';
+
+        $this->assertSame('success', $this->gateway->process_payment(1042)['result']);
+        $this->assertTrue($this->order->is_paid());
+        $this->assertSame(['invoice00001'], $this->ofTheOrder());
+    }
+
+    public function test_recovery_does_not_round_a_malformed_api_total_into_a_match(): void
+    {
+        $this->lose = 'server';
+        $this->gateway->process_payment(1042);
+        $this->pay(0);
+        $this->invoices[0]['amount'] = '49.904';
+
+        $this->assertSame(['result' => 'failure'], $this->gateway->process_payment(1042));
+        $this->assertFalse($this->order->is_paid());
+        $this->assertNotNull(WooCommerceOrder::invoiceAttemptOf($this->order));
+        $this->assertCount(1, $this->invoices);
+    }
+
+    /**
+     * Fields the store compares with the request it sent.
+     *
+     * @return iterable<string, array{string}>
+     */
+    public static function matchingFields(): iterable
+    {
+        foreach (['amount', 'currency', 'memo', 'success_url', 'cancel_url', 'customer_name'] as $field) {
+            yield $field => [$field];
+        }
+    }
+
+    /**
+     * A partial search result must not turn a lost answer into a second request for payment.
+     */
+    #[DataProvider('matchingFields')]
+    public function test_a_paid_invoice_missing_a_field_during_recovery_is_not_replaced(string $field): void
+    {
+        $this->lose = 'server';
+        $this->gateway->process_payment(1042);
+        $this->pay(0);
+        $paid = $this->invoices[0];
+        $this->assertArrayHasKey($field, $paid);
+        unset($this->invoices[0][$field]);
+
+        $this->assertSame(['result' => 'failure'], $this->gateway->process_payment(1042));
+        $this->assertNotNull(WooCommerceOrder::invoiceAttemptOf($this->order));
+        $this->assertCount(1, $this->invoices);
+
+        $this->invoices[0] = $paid;
+        $this->assertSame('success', $this->gateway->process_payment(1042)['result']);
+        $this->assertTrue($this->order->is_paid());
+        $this->assertSame(['invoice00001'], $this->ofTheOrder());
+    }
+
     /**
      * The invoice the first request made was paid, from a link the merchant passed on, and a hundred newer paid invoices
      * match the same search: the store reads on to the next page and finds it there.
@@ -251,6 +312,55 @@ final class OneInvoicePerOrderTest extends TestCase
         $this->assertSame('invoice00001', WooCommerceOrder::invoiceCodeOf($this->order));
         $this->assertTrue($this->order->is_paid());
         $this->assertSame(['result' => 'success', 'redirect' => $this->gateway->get_return_url($this->order)], $second);
+    }
+
+    /**
+     * The API keeps spaces in a customer's name that WordPress removes from the response.
+     */
+    public function test_a_name_only_lookup_finds_a_paid_invoice_with_repeated_spaces(): void
+    {
+        $this->order = new class(1042) extends WC_Order
+        {
+            public function get_formatted_billing_full_name(): string
+            {
+                return 'Grace  Hopper';
+            }
+        };
+        $this->order->set_billing_email('');
+        $GLOBALS['velirapay_test_orders'] = [1042 => $this->order];
+        $this->lose = 'server';
+        $this->gateway->process_payment(1042);
+        $this->pay(0);
+
+        $result = $this->gateway->process_payment(1042);
+
+        $this->assertSame(['invoice00001'], $this->ofTheOrder(), $this->story());
+        $this->assertTrue($this->order->is_paid());
+        $this->assertSame(['result' => 'success', 'redirect' => $this->gateway->get_return_url($this->order)], $result);
+    }
+
+    /**
+     * The API trims an ideographic space from the end of a customer's name, which WordPress keeps in the request.
+     */
+    public function test_a_name_only_lookup_finds_a_paid_invoice_whose_name_the_api_trimmed(): void
+    {
+        $this->order = new class(1042) extends WC_Order
+        {
+            public function get_formatted_billing_full_name(): string
+            {
+                return "Grace Hopper\u{3000}";
+            }
+        };
+        $this->order->set_billing_email('');
+        $GLOBALS['velirapay_test_orders'] = [1042 => $this->order];
+        $this->lose = 'server';
+        $this->gateway->process_payment(1042);
+        $this->pay(0);
+
+        $this->gateway->process_payment(1042);
+
+        $this->assertSame(['invoice00001'], $this->ofTheOrder(), $this->story());
+        $this->assertTrue($this->order->is_paid());
     }
 
     /**
@@ -411,6 +521,29 @@ final class OneInvoicePerOrderTest extends TestCase
     }
 
     /**
+     * A recovered invoice can be paid while WP-Cron is waiting to retry its void.
+     */
+    public function test_a_recovered_invoice_paid_before_its_void_retry_settles_the_cancelled_order(): void
+    {
+        $this->lose = 'wire';
+        $this->gateway->process_payment(1042);
+        $this->age(HOUR_IN_SECONDS);
+        $this->order->set_status('cancelled');
+        $this->busyVoids = ['invoice00001'];
+        Plugin::voidUnansweredInvoice(1042, 1);
+        $this->assertIsInt(wp_next_scheduled(Plugin::VOID_HOOK, [1042, 'invoice00001', 2, 'live']));
+
+        $this->pay(0);
+        Plugin::retryVoid(1042, 'invoice00001', 2, 'live');
+
+        $this->assertIsInt(wp_next_scheduled(Plugin::SETTLE_HOOK, [1042]));
+        Plugin::settlePaidOrder(1042);
+        $this->assertSame('processing', $this->order->get_status(), $this->story());
+        $this->assertSame('invoice00001', WooCommerceOrder::invoiceCodeOf($this->order));
+        $this->assertSame([], WooCommerceOrder::supersededInvoiceCodesOf($this->order));
+    }
+
+    /**
      * Trashing such an order does the same, so the removal itself never waits on VeliraPay.
      */
     public function test_trashing_an_order_abandoned_after_a_lost_answer_voids_the_invoice_it_made(): void
@@ -429,6 +562,33 @@ final class OneInvoicePerOrderTest extends TestCase
 
         $this->assertSame([], $this->payable(), $this->story());
         $this->assertCount(1, $this->posted);
+    }
+
+    public function test_the_same_invoice_on_two_pages_is_one_match_and_its_payment_is_kept(): void
+    {
+        $this->lose = 'server';
+        $this->gateway->process_payment(1042);
+
+        $addInvoice = function (int $number): void {
+            $code = sprintf('other%07d', $number);
+            $this->modes[$code] = 'live';
+            $this->invoices[] = [...$this->invoices[0], 'id' => $code, 'memo' => 'Another order'];
+        };
+        foreach (range(1, 99) as $number) {
+            $addInvoice($number);
+        }
+
+        // A new invoice moves the last match on page one to the start of page two.
+        $this->afterListing = function () use ($addInvoice): void {
+            $this->pay(0);
+            $addInvoice(100);
+        };
+
+        $result = $this->gateway->process_payment(1042);
+
+        $this->assertSame('invoice00001', WooCommerceOrder::invoiceCodeOf($this->order));
+        $this->assertTrue($this->order->is_paid());
+        $this->assertSame(['result' => 'success', 'redirect' => $this->gateway->get_return_url($this->order)], $result);
     }
 
     /**
@@ -561,6 +721,38 @@ final class OneInvoicePerOrderTest extends TestCase
     }
 
     /**
+     * Customers the invoice search also finds.
+     *
+     * @return iterable<string, array{string, string, string}>
+     */
+    public static function similarCustomers(): iterable
+    {
+        yield 'email contains the address' => ['grace@example.com', 'customer_email', 'othergrace@example.com'];
+        yield 'name contains the full name' => ['', 'customer_name', 'Grace Hopper Smith'];
+        yield 'same name but an email on a name-only request' => ['', 'customer_email', 'other@example.com'];
+    }
+
+    /**
+     * Cancellation only voids invoices issued to the customer in the original request.
+     */
+    #[DataProvider('similarCustomers')]
+    public function test_cancelling_a_lost_request_leaves_another_customers_invoice_payable(string $email, string $field, string $value): void
+    {
+        $this->order->set_billing_email($email);
+        $this->lose = 'wire';
+        $this->gateway->process_payment(1042);
+        $other = $this->orphanOf(0);
+        $this->invoices[1][$field] = $value;
+        $this->age(HOUR_IN_SECONDS);
+        $this->order->set_status('cancelled');
+
+        Plugin::voidUnansweredInvoice(1042, 1);
+
+        $this->assertSame([$other], $this->payable(), $this->story());
+        $this->assertSame(['invoice00001'], WooCommerceOrder::supersededInvoiceCodesOf($this->order));
+    }
+
+    /**
      * Cancelling the order voids every open invoice that fits its lost request, one an earlier release left behind
      * included, and keeps each code so news of it reaches the order; a void VeliraPay was too busy for is tried again.
      */
@@ -627,6 +819,41 @@ final class OneInvoicePerOrderTest extends TestCase
     }
 
     /**
+     * The invoice can be paid while the hourly check is trying to void it.
+     */
+    public function test_the_hourly_check_settles_a_payment_between_listing_and_voiding_the_invoice(): void
+    {
+        $this->lose = 'wire';
+        $this->gateway->process_payment(1042);
+        $this->age(HOUR_IN_SECONDS);
+        $this->afterListing = fn () => $this->pay(0);
+
+        Plugin::syncPendingOrders();
+
+        $this->assertSame('processing', $this->order->get_status(), $this->story());
+        $this->assertSame('invoice00001', WooCommerceOrder::invoiceCodeOf($this->order));
+    }
+
+    /**
+     * A voided invoice must stay set aside so the next poll cannot cancel the order.
+     */
+    public function test_the_hourly_check_leaves_an_invoice_voided_during_recovery_set_aside(): void
+    {
+        $this->lose = 'wire';
+        $this->gateway->process_payment(1042);
+        $this->age(HOUR_IN_SECONDS);
+        $this->afterListing = function (): void {
+            $this->invoices[0]['status'] = 'void';
+        };
+
+        Plugin::syncPendingOrders();
+
+        $this->assertSame('', WooCommerceOrder::invoiceCodeOf($this->order), $this->story());
+        $this->assertSame(['invoice00001'], WooCommerceOrder::supersededInvoiceCodesOf($this->order));
+        $this->assertSame('pending', $this->order->get_status());
+    }
+
+    /**
      * An open invoice the hourly check could not void stays payable, so it becomes the order's own, in the mode it was
      * made in, for polling and a cancellation to reach.
      */
@@ -643,6 +870,26 @@ final class OneInvoicePerOrderTest extends TestCase
         $this->assertSame('invoice00001', WooCommerceOrder::invoiceCodeOf($this->order));
         $this->assertSame([], WooCommerceOrder::supersededInvoiceCodesOf($this->order));
         $this->assertSame('live', WooCommerceOrder::invoiceModeOf($this->order));
+    }
+
+    /**
+     * An invoice recovered by the hourly check must still be replaced if the receipt address changed.
+     */
+    public function test_a_corrected_email_replaces_an_invoice_the_hourly_check_could_not_void(): void
+    {
+        $this->order->set_billing_email('grace@exmaple.com');
+        $this->lose = 'wire';
+        $this->gateway->process_payment(1042);
+        $this->busyVoids = ['invoice00001'];
+        $this->age(HOUR_IN_SECONDS);
+        $this->order->set_billing_email('grace@example.com');
+        Plugin::syncPendingOrders();
+
+        $result = $this->gateway->process_payment(1042);
+
+        $this->assertSame(['invoice00002'], $this->payable(), $this->story());
+        $this->assertSame('grace@example.com', $this->invoices[1]['customer_email']);
+        $this->assertSame(['result' => 'success', 'redirect' => 'https://velirapay.com/i/invoice00002'], $result);
     }
 
     /**
@@ -800,7 +1047,7 @@ final class OneInvoicePerOrderTest extends TestCase
 
         foreach ((array) json_decode($body, true) as $field => $value) {
             if (is_string($field) && $field !== 'send_email') {
-                $invoice[$field] = $value;
+                $invoice[$field] = is_string($value) ? self::trimmed($value) : $value;
             }
         }
 
@@ -832,7 +1079,7 @@ final class OneInvoicePerOrderTest extends TestCase
     private function listed(string $mode, array $query): array
     {
         $status = is_string($query['status'] ?? null) && in_array($query['status'], ['open', 'paid', 'void'], true) ? $query['status'] : '';
-        $search = is_string($query['search'] ?? null) ? $query['search'] : '';
+        $search = is_string($query['search'] ?? null) ? self::trimmed($query['search']) : '';
         $perPage = max(1, min(100, is_numeric($query['per_page'] ?? null) ? (int) $query['per_page'] : 25));
         $page = max(1, is_numeric($query['page'] ?? null) ? (int) $query['page'] : 1);
 
@@ -852,6 +1099,14 @@ final class OneInvoicePerOrderTest extends TestCase
         }
 
         return $answer;
+    }
+
+    /**
+     * Trim a string as the API trims everything it is sent, Unicode spaces included.
+     */
+    private static function trimmed(string $value): string
+    {
+        return preg_replace('/^[\s\x{00A0}\x{3000}]+|[\s\x{00A0}\x{3000}]+$/u', '', $value) ?? $value;
     }
 
     /**

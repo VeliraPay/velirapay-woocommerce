@@ -59,6 +59,25 @@ final class GatewayTest extends TestCase
         $this->assertSame('liveinvoice12', WooCommerceOrder::invoiceCodeOf($order));
     }
 
+    public function test_checkout_keeps_the_cents_of_a_large_order_total(): void
+    {
+        $order = new WC_Order(1042);
+        $order->set_total('1234567890123456.01');
+
+        $this->assertSame('1234567890123456.01', $this->createdInvoiceBody($order)['amount']);
+    }
+
+    public function test_checkout_reuses_an_invoice_whose_amount_is_written_with_one_decimal_place(): void
+    {
+        $order = new WC_Order(1042);
+        $order->update_meta_data(WooCommerceOrder::INVOICE_CODE_META, 'liveinvoice12');
+        $GLOBALS['velirapay_test_orders'] = [1042 => $order];
+        $this->route(['GET invoices/liveinvoice12' => [200, self::invoiceJson('liveinvoice12', 'open', '49.9')]]);
+
+        $this->assertSame(['result' => 'success', 'redirect' => 'https://velirapay.com/i/liveinvoice12'], $this->gateway()->process_payment(1042));
+        $this->assertSame([['GET invoices/liveinvoice12', null]], $this->sent);
+    }
+
     public function test_an_open_invoice_matching_the_order_is_reused(): void
     {
         $order = new WC_Order(1042);
@@ -72,6 +91,22 @@ final class GatewayTest extends TestCase
         $gateway->settings = ['live_api_key' => 'vp_live_example'];
 
         $this->assertSame(['result' => 'success', 'redirect' => 'https://velirapay.com/i/liveinvoice12'], $gateway->process_payment(1042));
+    }
+
+    public function test_reusing_an_underpaid_invoice_holds_the_order_once_even_if_the_webhook_was_missed(): void
+    {
+        $order = new WC_Order(1042);
+        $order->update_meta_data(WooCommerceOrder::INVOICE_CODE_META, 'liveinvoice12');
+        $GLOBALS['velirapay_test_orders'] = [1042 => $order];
+        $this->route([
+            'GET invoices/liveinvoice12' => [200, '{"data":{"id":"liveinvoice12","status":"open","amount":"49.90","currency":"EUR","hosted_url":"https://velirapay.com/i/liveinvoice12","charges":[{"id":"charge1042","status":"underpaid"}]}}'],
+        ]);
+        $gateway = $this->gateway();
+
+        $this->assertSame(['result' => 'success', 'redirect' => 'https://velirapay.com/i/liveinvoice12'], $gateway->process_payment(1042));
+        $this->assertSame('on-hold', $order->get_status());
+        $this->assertSame('success', $gateway->process_payment(1042)['result']);
+        $this->assertSame(['Charge charge1042 is underpaid. Check it in the VeliraPay dashboard.'], array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
     }
 
     public function test_a_replacement_whose_creation_fails_leaves_no_voided_invoice_current_for_its_void_to_cancel_the_order(): void
@@ -92,6 +127,85 @@ final class GatewayTest extends TestCase
         Plugin::syncPendingOrders();
 
         $this->assertSame('pending', $order->get_status());
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function unusableCheckoutInvoices(): iterable
+    {
+        yield 'different amount' => [self::invoiceJson('newinvoice34', 'open', '49.89')];
+        yield 'different currency' => [str_replace('EUR', 'USD', self::invoiceJson('newinvoice34', 'open', '49.90'))];
+        yield 'already void' => [self::invoiceJson('newinvoice34', 'void', '49.90')];
+        yield 'missing total' => ['{"data":{"id":"newinvoice34","status":"open","hosted_url":"https://velirapay.com/i/newinvoice34"}}'];
+    }
+
+    #[DataProvider('unusableCheckoutInvoices')]
+    public function test_checkout_does_not_redirect_to_an_invoice_that_does_not_match_its_request(string $response): void
+    {
+        $order = new WC_Order(1042);
+        $GLOBALS['velirapay_test_orders'] = [1042 => $order];
+        $this->route(['POST invoices' => [201, $response]]);
+
+        $this->assertSame(['result' => 'failure'], $this->gateway()->process_payment(1042));
+        $this->assertSame('', WooCommerceOrder::invoiceCodeOf($order));
+        $this->assertNotNull(WooCommerceOrder::invoiceAttemptOf($order));
+    }
+
+    public function test_an_incomplete_creation_reply_preserves_the_request_and_its_key_for_the_next_checkout(): void
+    {
+        $order = new WC_Order(1042);
+        $GLOBALS['velirapay_test_orders'] = [1042 => $order];
+        $this->route(['POST invoices' => [201, '{"data":{"id":"newinvoice34","status":"open"}}']]);
+
+        $this->assertSame(['result' => 'failure'], $this->gateway()->process_payment(1042));
+        $this->assertSame('', WooCommerceOrder::invoiceCodeOf($order));
+        $this->assertNotNull(WooCommerceOrder::invoiceAttemptOf($order));
+
+        $this->route([
+            'POST invoices' => [201, self::invoiceJson('newinvoice34', 'open', '49.90')],
+            'GET invoices/newinvoice34' => [200, self::invoiceJson('newinvoice34', 'open', '49.90')],
+        ]);
+
+        $this->assertSame(['result' => 'success', 'redirect' => 'https://velirapay.com/i/newinvoice34'], $this->gateway()->process_payment(1042));
+        $this->assertSame($this->sent[0], $this->sent[1]);
+        $this->assertNull(WooCommerceOrder::invoiceAttemptOf($order));
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function incompleteInvoices(): iterable
+    {
+        yield 'no status' => ['{"data":{"id":"oldinvoice12"}}'];
+        yield 'no checkout link' => ['{"data":{"id":"oldinvoice12","status":"open","amount":"64.90","currency":"EUR"}}'];
+        yield 'no amount' => ['{"data":{"id":"oldinvoice12","status":"open","currency":"EUR","hosted_url":"https://velirapay.com/i/oldinvoice12"}}'];
+        yield 'no currency' => ['{"data":{"id":"oldinvoice12","status":"open","amount":"64.90","hosted_url":"https://velirapay.com/i/oldinvoice12"}}'];
+    }
+
+    #[DataProvider('incompleteInvoices')]
+    public function test_an_incomplete_invoice_cannot_finish_checkout_or_be_replaced(string $reply): void
+    {
+        $order = $this->orderWithOutdatedInvoice();
+        $this->route(['GET invoices/oldinvoice12' => [200, $reply]]);
+
+        $this->assertSame(['result' => 'failure'], $this->gateway()->process_payment(1042));
+        $this->assertSame('oldinvoice12', WooCommerceOrder::invoiceCodeOf($order));
+        $this->assertSame(['GET invoices/oldinvoice12'], array_column($this->sent, 0));
+    }
+
+    public function test_an_unconfirmed_void_cannot_create_a_second_invoice(): void
+    {
+        $order = $this->orderWithOutdatedInvoice();
+        $this->route([
+            'GET invoices/oldinvoice12' => [200, self::invoiceJson('oldinvoice12', 'open', '49.90')],
+            'POST invoices/oldinvoice12/void' => [200, self::invoiceJson('oldinvoice12', 'open', '49.90')],
+            'POST invoices' => [201, self::invoiceJson('newinvoice34', 'open', '64.90')],
+        ]);
+
+        $this->assertSame(['result' => 'failure'], $this->gateway()->process_payment(1042));
+        $this->assertSame('oldinvoice12', WooCommerceOrder::invoiceCodeOf($order));
+        $this->assertCount(2, $this->sent);
     }
 
     public function test_the_attempt_after_a_failed_replacement_uses_the_same_idempotency_key(): void
@@ -149,7 +263,9 @@ final class GatewayTest extends TestCase
             return match (true) {
                 $route === 'POST invoices' && $key !== $firstKey => ['status' => 201, 'body' => (string) json_encode(['data' => $invoice('secondinvoice')])],
                 $route === 'POST invoices' => ['status' => 409, 'body' => '{"message":"A request with this Idempotency-Key was started and its answer was lost.","code":"idempotency_outcome_unknown"}'],
-                str_starts_with($route, 'GET invoices?') => ['status' => $listing, 'body' => (string) json_encode(['data' => array_fill(0, $held, $made)])],
+                str_starts_with($route, 'GET invoices?') => ['status' => $listing, 'body' => (string) json_encode([
+                    'data' => $made === null ? [] : array_slice([$made, [...$made, 'id' => 'otherinvoice']], 0, $held),
+                ])],
                 $route === 'GET invoices/firstinvoice1' => ['status' => 200, 'body' => (string) json_encode(['data' => $made])],
                 default => ['status' => 404, 'body' => '{"message":"No such object."}'],
             };
@@ -267,6 +383,43 @@ final class GatewayTest extends TestCase
         $this->assertSame('https://velirapay.com/i/oldinvoice12', $order->get_meta(WooCommerceOrder::INVOICE_URL_META));
         $this->assertSame([], WooCommerceOrder::supersededInvoiceCodesOf($order));
         $this->assertNotContains('POST invoices', array_column($this->sent, 0));
+    }
+
+    /**
+     * A 409 can also mean the invoice closed after checkout first read it.
+     *
+     * @return iterable<string, array{int, string, string, string, string}>
+     */
+    public static function invoicesAfterVoidConflict(): iterable
+    {
+        yield 'voided elsewhere' => [200, self::invoiceJson('oldinvoice12', 'void', '49.90'), 'newinvoice34', 'pending', 'https://velirapay.com/i/newinvoice34'];
+        yield 'underpaid before the void' => [200, '{"data":{"id":"oldinvoice12","status":"open","amount":"49.90","currency":"EUR","hosted_url":"https://velirapay.com/i/oldinvoice12","charges":[{"id":"charge1042","status":"underpaid"}]}}', 'oldinvoice12', 'on-hold', 'https://velirapay.com/i/oldinvoice12'];
+        yield 'paid before the void' => [200, '{"data":{"id":"oldinvoice12","number":"INV-0042","status":"paid","amount":"49.90","currency":"EUR","charges":[{"id":"charge1042","status":"paid","accepted_at":null}]}}', 'oldinvoice12', 'on-hold', 'https://store.example/checkout/order-received/1042/?key=wc_order_example'];
+        yield 'status unavailable' => [503, '{"message":"Service unavailable."}', 'oldinvoice12', 'pending', ''];
+    }
+
+    /**
+     * Settle the updated state before replacing an invoice or redirecting the customer to it.
+     */
+    #[DataProvider('invoicesAfterVoidConflict')]
+    public function test_checkout_rechecks_an_outdated_invoice_after_a_409(int $status, string $body, string $code, string $orderStatus, string $redirect): void
+    {
+        $order = $this->orderWithOutdatedInvoice();
+        $this->route([
+            'GET invoices/oldinvoice12' => fn (): array => count($this->sent) === 1
+                ? [200, self::invoiceJson('oldinvoice12', 'open', '49.90')]
+                : [$status, $body],
+            'POST invoices/oldinvoice12/void' => [409, '{"message":"Only open invoices without a payment on its way can be voided."}'],
+            'POST invoices' => [201, self::invoiceJson('newinvoice34', 'open', '64.90')],
+        ]);
+
+        $result = $this->gateway()->process_payment(1042);
+
+        $this->assertSame($redirect === '' ? ['result' => 'failure'] : ['result' => 'success', 'redirect' => $redirect], $result);
+        $this->assertSame($orderStatus, $order->get_status());
+        $this->assertSame($code, WooCommerceOrder::invoiceCodeOf($order));
+        $this->assertSame($code === 'oldinvoice12' ? [] : ['oldinvoice12'], WooCommerceOrder::supersededInvoiceCodesOf($order));
+        $this->assertSame($code === 'newinvoice34', in_array('POST invoices', array_column($this->sent, 0), true));
     }
 
     /**
@@ -743,7 +896,9 @@ final class GatewayTest extends TestCase
         $GLOBALS['velirapay_test_http'] = static function (string $url, array $args) use (&$body): array {
             $body = is_string($args['body'] ?? null) ? json_decode($args['body'], true) : null;
 
-            return ['status' => 201, 'body' => self::invoiceJson('newinvoice34', 'open', '49.90')];
+            $amount = is_array($body) && is_string($body['amount'] ?? null) ? $body['amount'] : '49.90';
+
+            return ['status' => 201, 'body' => self::invoiceJson('newinvoice34', 'open', $amount)];
         };
 
         $this->assertSame(['result' => 'success', 'redirect' => 'https://velirapay.com/i/newinvoice34'], $this->gateway()->process_payment(1042));

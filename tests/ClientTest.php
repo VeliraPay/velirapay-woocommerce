@@ -52,7 +52,7 @@ final class ClientTest extends TestCase
 
     public function test_an_answers_text_is_sanitized_and_its_urls_kept_as_urls(): void
     {
-        $client = $this->client(200, '{"data":{"id":"w7c2h5j9d3kx","number":"<b>INV-0042</b>","hosted_url":"https://velirapay.com/i/w7c2h5j9d3kx?lang=fr","charges":[{"id":"z8x6c4v2b0nm","asset_amount":"0.002500000000000000","credited":true,"confirmations":3,"memo":null}]}}');
+        $client = $this->client(200, '{"data":{"id":"w7c2h5j9d3kx","number":"<b>INV-0042</b>","status":"open","hosted_url":"https://velirapay.com/i/w7c2h5j9d3kx?lang=fr","charges":[{"id":"z8x6c4v2b0nm","asset_amount":"0.002500000000000000","credited":true,"confirmations":3,"memo":null}]}}');
 
         $invoice = $client->retrieveInvoice('w7c2h5j9d3kx');
 
@@ -158,6 +158,57 @@ final class ClientTest extends TestCase
         $this->client(200, '{"ok":true}')->retrieveInvoice('w7c2h5j9d3kx');
     }
 
+    public function test_an_invoice_response_for_another_order_is_refused(): void
+    {
+        $this->expectException(ApiException::class);
+
+        $this->client(200, '{"data":{"id":"invoice00002","status":"paid"}}')->retrieveInvoice('invoice00001');
+    }
+
+    public function test_a_paid_invoice_without_a_paying_charge_cannot_complete_an_order(): void
+    {
+        $this->expectException(ApiException::class);
+
+        $this->client(200, '{"data":{"id":"invoice00001","status":"paid","amount":"49.90","currency":"EUR","charges":[]}}')->retrieveInvoice('invoice00001');
+    }
+
+    public function test_a_paid_invoice_from_a_list_needs_the_paying_charge_identifier(): void
+    {
+        $this->expectException(ApiException::class);
+
+        $this->client(200, '{"data":[{"id":"invoice00001","status":"paid","charges":[{"status":"paid","accepted_at":null}]}]}')->invoicesMatching('grace@example.com', 1);
+    }
+
+    public function test_an_empty_object_is_not_an_empty_invoice_page(): void
+    {
+        $this->expectException(ApiException::class);
+
+        $this->client(200, '{"data":{}}')->invoicesMatching('grace@example.com', 1);
+    }
+
+    public function test_an_unknown_invoice_status_cannot_be_treated_as_a_void_invoice(): void
+    {
+        $this->expectException(ApiException::class);
+
+        $this->client(200, '{"data":[{"id":"invoice00001","status":"unknown"}]}')->invoicesMatching('grace@example.com', 1);
+    }
+
+    public function test_an_incomplete_invoice_page_cannot_be_mistaken_for_the_end_of_the_search(): void
+    {
+        $client = $this->client(200, '{"data":[{"id":"invoice00001","status":"open"},null]}');
+
+        $this->expectException(ApiException::class);
+        $client->invoicesMatching('grace@example.com', 1);
+    }
+
+    public function test_a_single_page_cannot_count_an_invoice_twice(): void
+    {
+        $client = $this->client(200, '{"data":[{"id":"invoice00001","status":"open"},{"id":"invoice00001","status":"open"}]}');
+
+        $this->expectException(ApiException::class);
+        $client->invoicesMatching('grace@example.com', 1);
+    }
+
     public function test_a_transport_failure_is_passed_on(): void
     {
         $client = new Client('vp_live_secret', static function (): array {
@@ -193,7 +244,7 @@ final class ClientTest extends TestCase
 
     public function test_the_base_url_can_be_changed(): void
     {
-        $client = new Client('vp_test_secret', $this->transport(200, '{"data":{}}'), 'velirapay-woocommerce/0.1.0', 'https://api.velirapay.test/');
+        $client = new Client('vp_test_secret', $this->transport(200, '{"data":{"id":"w7c2h5j9d3kx","status":"open"}}'), 'velirapay-woocommerce/0.1.0', 'https://api.velirapay.test/');
 
         $client->retrieveInvoice('w7c2h5j9d3kx');
 

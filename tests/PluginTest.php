@@ -39,6 +39,22 @@ final class PluginTest extends TestCase
      */
     private array $sent = [];
 
+    /**
+     * The order may have moved to another payment method since the action was offered.
+     */
+    public function test_a_stale_status_check_cannot_settle_an_order_using_another_gateway(): void
+    {
+        $order = $this->pendingOrder();
+        $this->assertNotEmpty(Plugin::addOrderAction([], $order));
+        $order->set_payment_method('cod');
+        $this->answer(200, '{"data":{"id":"invoice1042","status":"paid","amount":"49.90","currency":"EUR","charges":[{"id":"charge1042","status":"paid","accepted_at":null}]}}');
+
+        Plugin::checkStatus($order);
+
+        $this->assertSame('pending', $order->get_status());
+        $this->assertSame([], $this->requests);
+    }
+
     public function test_polling_continues_past_fifty_orders_without_skipping_failed_or_changed_orders(): void
     {
         $orders = [];
@@ -91,6 +107,7 @@ final class PluginTest extends TestCase
     {
         yield 'a charge awaiting payment or confirming' => ['pending'];
         yield 'a short payment' => ['underpaid'];
+        yield 'a paid charge before the invoice catches up' => ['paid'];
     }
 
     #[DataProvider('paymentsInProgress')]
@@ -105,6 +122,32 @@ final class PluginTest extends TestCase
         $this->assertFalse(Plugin::keepOrderBeingPaid(true, $order));
         $this->assertSame($chargeStatus === 'underpaid' ? 'on-hold' : 'pending', $order->get_status());
         $this->assertSame(['https://api.velirapay.com/v1/invoices/invoice1042'], $this->requests);
+    }
+
+    /**
+     * Replies that cannot rule out a payment in progress.
+     *
+     * @return iterable<string, array{string}>
+     */
+    public static function unreadableInvoices(): iterable
+    {
+        yield 'no invoice' => ['{"data":{}}'];
+        yield 'no charge list' => ['{"data":{"id":"invoice1042","status":"open"}}'];
+        yield 'missing charge status' => ['{"data":{"id":"invoice1042","status":"open","charges":[{"id":"k3v9x2m7q8wz"}]}}'];
+    }
+
+    #[DataProvider('unreadableInvoices')]
+    public function test_an_unreadable_invoice_leaves_a_recent_order_time_to_finish_paying(string $body): void
+    {
+        $order = $this->pendingOrder();
+        $order->set_date_created(gmdate('c', time() - 70 * 60));
+        $this->answer(200, $body);
+
+        $this->assertFalse(Plugin::keepOrderBeingPaid(true, $order));
+        $this->assertSame('pending', $order->get_status());
+
+        $order->set_date_created(gmdate('c', time() - DAY_IN_SECONDS));
+        $this->assertTrue(Plugin::keepOrderBeingPaid(true, $order));
     }
 
     public function test_the_hold_stock_timer_marks_an_order_paid_instead_of_cancelling_it_when_its_invoice_was_paid(): void
@@ -203,6 +246,94 @@ final class PluginTest extends TestCase
         $this->assertSame([], $this->sent);
     }
 
+    /**
+     * A recovered invoice with payment in progress must still be found by the next payment event.
+     */
+    public function test_a_recovered_invoice_still_confirming_on_a_void_retry_stays_linked(): void
+    {
+        $order = $this->pendingOrder();
+        $order->set_status('cancelled');
+        WooCommerceOrder::setInvoiceAside($order, 'invoice1042', 'live');
+        $this->route([
+            'POST invoices/invoice1042/void' => [409, '{"message":"Conflict."}'],
+            'GET invoices/invoice1042' => [200, '{"data":{"id":"invoice1042","status":"open","charges":[{"id":"charge1042","status":"pending","asset":"BTC"}]}}'],
+        ]);
+
+        Plugin::retryVoid(1042, 'invoice1042', 2, 'live');
+
+        $this->assertSame('invoice1042', WooCommerceOrder::invoiceCodeOf($order));
+        $this->assertSame([], WooCommerceOrder::supersededInvoiceCodesOf($order));
+        $this->assertSame('cancelled', $order->get_status());
+        $this->assertFalse(wp_next_scheduled(Plugin::SETTLE_HOOK, [1042]));
+    }
+
+    /**
+     * A payment on an old invoice cannot be applied by polling its replacement.
+     */
+    public function test_a_paid_old_invoice_on_a_void_retry_leaves_the_replacement_alone(): void
+    {
+        $order = $this->pendingOrder();
+        $order->set_status('cancelled');
+        WooCommerceOrder::rememberInvoice($order, ['id' => 'newinvoice'], 'live');
+        $this->route([
+            'POST invoices/invoice1042/void' => [409, '{"message":"Conflict."}'],
+            'GET invoices/invoice1042' => [200, '{"data":{"id":"invoice1042","status":"paid","amount":"49.90","currency":"EUR","charges":[{"id":"charge1042","status":"paid","accepted_at":null}]}}'],
+        ]);
+
+        Plugin::retryVoid(1042, 'invoice1042', 2, 'live');
+
+        $this->assertSame('newinvoice', WooCommerceOrder::invoiceCodeOf($order));
+        $this->assertFalse(wp_next_scheduled(Plugin::SETTLE_HOOK, [1042]));
+        $this->assertSame(['VeliraPay invoice invoice1042 was paid but is no longer the invoice for this order. Check the payment in the VeliraPay dashboard.'], array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
+    }
+
+    /**
+     * A failed status read after a refused void must still give a paid order a chance to settle.
+     */
+    public function test_a_failed_read_after_a_refused_void_is_retried_until_the_paid_order_is_recovered(): void
+    {
+        $order = $this->pendingOrder();
+        $order->set_status('cancelled');
+        $conflict = [409, '{"message":"Only open invoices without a payment on its way can be voided."}'];
+        $this->route([
+            'POST invoices/invoice1042/void' => $conflict,
+            'GET invoices/invoice1042' => [503, '{"message":"Try again."}'],
+        ]);
+
+        Plugin::voidInvoiceOfCancelledOrder(1042, $order);
+
+        $this->assertIsInt(wp_next_scheduled(Plugin::VOID_HOOK, [1042, 'invoice1042', 2]));
+        $this->assertSame([], wc_get_order_notes(['order_id' => 1042]));
+        $this->route([
+            'POST invoices/invoice1042/void' => $conflict,
+            'GET invoices/invoice1042' => [200, '{"data":{"id":"invoice1042","status":"paid","amount":"49.90","currency":"EUR","charges":[{"id":"charge1042","status":"paid","accepted_at":null}]}}'],
+        ]);
+
+        Plugin::retryVoid(1042, 'invoice1042', 2);
+
+        $this->assertIsInt(wp_next_scheduled(Plugin::SETTLE_HOOK, [1042]));
+        Plugin::settlePaidOrder(1042);
+        $this->assertSame('processing', $order->get_status());
+    }
+
+    /**
+     * A status read refused permanently needs a note because cancelled orders are outside the hourly poll.
+     */
+    public function test_a_permanently_unreadable_invoice_after_a_refused_void_is_noted(): void
+    {
+        $order = $this->pendingOrder();
+        $order->set_status('cancelled');
+        $this->route([
+            'POST invoices/invoice1042/void' => [409, '{"message":"Conflict."}'],
+            'GET invoices/invoice1042' => [403, '{"message":"Missing invoices:read."}'],
+        ]);
+
+        Plugin::voidInvoiceOfCancelledOrder(1042, $order);
+
+        $this->assertSame(['The VeliraPay invoice could not be voided: Missing invoices:read.'], array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
+        $this->assertSame([], $GLOBALS['velirapay_test_events'] ?? []);
+    }
+
     public function test_a_void_refused_because_a_payment_keeps_the_invoice_payable_says_so(): void
     {
         $order = $this->pendingOrder();
@@ -294,6 +425,23 @@ final class PluginTest extends TestCase
         $this->assertContains('The VeliraPay invoice was voided; it can no longer be paid.', array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
     }
 
+    /**
+     * A missing key for the invoice's mode leaves the void to the merchant.
+     */
+    public function test_a_missing_live_key_notes_the_failed_void_without_using_the_test_key(): void
+    {
+        $order = $this->pendingOrder();
+        $order->set_status('cancelled');
+        $order->update_meta_data(WooCommerceOrder::INVOICE_MODE_META, 'live');
+        Plugin::gateway()->settings = ['testmode' => 'yes', 'test_api_key' => 'vp_test_example'];
+        $this->route([]);
+
+        Plugin::voidInvoiceOfCancelledOrder(1042, $order);
+
+        $this->assertSame([], $this->sent);
+        $this->assertSame(['VeliraPay invoice invoice1042 could not be voided because there is no live API key. Check it in the VeliraPay dashboard.'], array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
+    }
+
     public function test_a_voided_invoice_is_noted(): void
     {
         $order = $this->pendingOrder();
@@ -379,7 +527,7 @@ final class PluginTest extends TestCase
 
         $this->assertStringContainsString('invoices:write', $this->notices());
 
-        $this->route(['POST invoices' => [201, '{"data":{"id":"invoice1042","status":"open"}}']]);
+        $this->route(['POST invoices' => [201, '{"data":{"id":"invoice1042","status":"open","hosted_url":"https://velirapay.com/i/invoice1042"}}']]);
         $client->createInvoice(['amount' => '49.90'], 'key');
 
         $this->assertStringNotContainsString('refused', $this->notices());
@@ -431,6 +579,19 @@ final class PluginTest extends TestCase
             $GLOBALS['velirapay_test_screen'] = $screen;
             $this->assertSame('', $this->notices(), $screen);
         }
+    }
+
+    /**
+     * A saved key for another mode cannot create the invoice the checkout would ask for.
+     */
+    public function test_a_gateway_with_a_key_for_the_wrong_mode_is_not_offered_at_checkout(): void
+    {
+        $this->pendingOrder();
+        $gateway = Plugin::gateway();
+        $gateway->settings = ['live_api_key' => 'vp_test_example'];
+
+        $this->assertFalse($gateway->is_available());
+        $this->assertStringContainsString('has no live API key', $this->notices());
     }
 
     public function test_an_account_that_takes_no_coin_is_explained_when_checkout_found_so(): void

@@ -6,6 +6,7 @@ namespace VeliraPay\WooCommerce\Tests;
 
 use PHPUnit\Framework\TestCase;
 use VeliraPay\WooCommerce\Orders\StatusSync;
+use VeliraPay\WooCommerce\Orders\WooCommerceOrder;
 use VeliraPay\WooCommerce\Tests\Support\FakeOrder;
 use VeliraPay\WooCommerce\Tests\Support\FakeOrders;
 use VeliraPay\WooCommerce\Webhooks\Handler;
@@ -109,6 +110,38 @@ final class HandlerTest extends TestCase
     }
 
     /**
+     * A paid status alone cannot distinguish a full payment from an accepted short one.
+     */
+    public function test_a_paid_delivery_without_a_paying_charge_waits_for_a_complete_invoice(): void
+    {
+        $order = new FakeOrder('pending');
+        $invoice = ['status' => 'paid', 'amount' => '49.90', 'currency' => 'EUR'];
+        $payload = self::payload('invoice.paid', 'live', ['invoice' => ['code' => 'w7c2h5j9d3kx', ...$invoice, 'charges' => []]]);
+        $signature = Signature::header($payload, self::LIVE_SECRET);
+        $current = ['id' => 'w7c2h5j9d3kx', ...$invoice];
+        $answers = [
+            $current,
+            $current + ['charges' => [['id' => 'k3v9x2m7q8wz', 'status' => 'paid']]],
+            $current + ['charges' => [['id' => 'k3v9x2m7q8wz', 'status' => 'paid', 'accepted_at' => '2026-11-24T10:00:00.000000Z']]],
+        ];
+        $now = function () use (&$answers): ?array {
+            return array_shift($answers);
+        };
+        $handler = new Handler(new FakeOrders(['w7c2h5j9d3kx' => $order]), new StatusSync, 'live', ['live' => [self::LIVE_SECRET], 'test' => []], $now);
+
+        $missingCharge = $handler->handle($payload, $signature);
+        $missingAcceptance = $handler->handle($payload, $signature);
+        $this->assertSame(503, $missingCharge['status']);
+        $this->assertSame(503, $missingAcceptance['status']);
+        $this->assertSame('pending', $order->status);
+        $this->assertSame([], $order->events);
+
+        $this->assertSame(200, $handler->handle($payload, $signature)['status']);
+        $this->assertSame('on-hold', $order->status);
+        $this->assertNull($order->transactionId);
+    }
+
+    /**
      * While the invoice cannot be read, such a delivery changes nothing and is refused so VeliraPay sends it again, and the retry is handled once it can.
      */
     public function test_a_paid_delivery_that_does_not_say_how_waits_while_the_invoice_cannot_be_read(): void
@@ -166,7 +199,10 @@ final class HandlerTest extends TestCase
     public function test_a_secret_saved_for_both_modes_signs_for_either(): void
     {
         $order = new FakeOrder('pending');
-        $payload = self::payload('invoice.paid', 'live', ['invoice' => ['code' => 'w7c2h5j9d3kx', 'status' => 'paid', 'amount' => '49.90', 'currency' => 'EUR']]);
+        $payload = self::payload('invoice.paid', 'live', ['invoice' => [
+            'code' => 'w7c2h5j9d3kx', 'status' => 'paid', 'amount' => '49.90', 'currency' => 'EUR',
+            'charges' => [['code' => 'k3v9x2m7q8wz', 'status' => 'paid', 'accepted_at' => null]],
+        ]]);
         $handler = new Handler(new FakeOrders(['w7c2h5j9d3kx' => $order]), new StatusSync, 'live', ['live' => [self::TEST_SECRET], 'test' => [self::TEST_SECRET]]);
 
         $this->assertSame(200, $handler->handle($payload, Signature::header($payload, self::TEST_SECRET))['status']);
@@ -380,5 +416,61 @@ final class HandlerTest extends TestCase
             'created_at' => '2026-10-13T10:05:42.000000Z',
             'data' => $data,
         ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+    }
+
+    public function test_a_failed_refund_note_keeps_the_delivery_retryable(): void
+    {
+        $order = new class(1042) extends \WC_Order
+        {
+            public bool $fail = true;
+
+            public int $savedNotes = 0;
+
+            /** @param array<string, mixed> $meta_data */
+            public function add_order_note(mixed $note, mixed $is_customer_note = 0, mixed $added_by_user = false, mixed $meta_data = []): int
+            {
+                return $this->fail ? 0 : ++$this->savedNotes;
+            }
+        };
+        $wrapped = new WooCommerceOrder($order);
+        $handler = new Handler(new FakeOrders(['w7c2h5j9d3kx' => $wrapped]), new StatusSync, 'live', ['live' => [self::LIVE_SECRET], 'test' => []]);
+        $payload = self::payload('charge.refunded', 'live', ['charge' => [
+            'code' => 'z8x6c4v2b0nm', 'asset' => 'BTC', 'refunded_amount' => '0.001', 'invoice' => ['code' => 'w7c2h5j9d3kx'],
+        ]]);
+        $signature = Signature::header($payload, self::LIVE_SECRET);
+
+        $this->assertSame(503, $handler->handle($payload, $signature)['status']);
+        $this->assertSame([], $wrapped->handledEvents());
+        $order->fail = false;
+        $this->assertSame(200, $handler->handle($payload, $signature)['status']);
+        $this->assertSame('Already handled.', $handler->handle($payload, $signature)['body']);
+        $this->assertSame(1, $order->savedNotes);
+    }
+
+    public function test_a_failed_order_write_keeps_the_delivery_retryable(): void
+    {
+        $order = new class(1042) extends \WC_Order
+        {
+            public bool $fail = true;
+
+            public function payment_complete(mixed $transactionId = ''): bool
+            {
+                return ! $this->fail && parent::payment_complete($transactionId);
+            }
+        };
+        $order->update_meta_data(WooCommerceOrder::INVOICE_CODE_META, 'w7c2h5j9d3kx');
+        $wrapped = new WooCommerceOrder($order);
+        $handler = new Handler(new FakeOrders(['w7c2h5j9d3kx' => $wrapped]), new StatusSync, 'live', ['live' => [self::LIVE_SECRET], 'test' => []]);
+        $payload = self::payload('invoice.paid', 'live', ['invoice' => [
+            'code' => 'w7c2h5j9d3kx', 'number' => 'INV-0042', 'status' => 'paid', 'amount' => '49.90', 'currency' => 'EUR',
+            'charges' => [['code' => 'z8x6c4v2b0nm', 'status' => 'paid', 'asset' => 'USDC', 'accepted_at' => null]],
+        ]]);
+        $signature = Signature::header($payload, self::LIVE_SECRET);
+
+        $this->assertSame(503, $handler->handle($payload, $signature)['status']);
+        $this->assertSame([], $wrapped->handledEvents());
+        $order->fail = false;
+        $this->assertSame(200, $handler->handle($payload, $signature)['status']);
+        $this->assertTrue($wrapped->isPaid());
     }
 }

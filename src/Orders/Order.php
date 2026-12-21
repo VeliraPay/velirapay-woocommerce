@@ -65,4 +65,11 @@ interface Order
      * Remember that a webhook event was applied to the order.
      */
     public function rememberEvent(string $eventId): void;
+
+    /**
+     * Get the applied events and charge markers.
+     *
+     * @return list<string>
+     */
+    public function handledEvents(): array;
 }

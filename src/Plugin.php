@@ -498,8 +498,13 @@ final class Plugin
         }
 
         $status = $invoice['status'] ?? null;
+        $paying = $status === 'open' ? self::hasPaymentInProgress($invoice) : false;
 
-        if ($status === 'paid' || ($status === 'open' && self::hasPaymentInProgress($invoice))) {
+        if ($paying === null) {
+            return self::mayStillBePaid($order) ? false : $shouldCancel;
+        }
+
+        if ($status === 'paid' || $paying) {
             (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $invoice);
 
             return false;
@@ -530,7 +535,7 @@ final class Plugin
      */
     public static function checkStatus(mixed $order): void
     {
-        if (! $order instanceof WC_Order || ! current_user_can('edit_shop_orders')) {
+        if (! $order instanceof WC_Order || $order->get_payment_method() !== Gateway::ID || WooCommerceOrder::invoiceCodeOf($order) === '' || ! current_user_can('edit_shop_orders')) {
             return;
         }
 
@@ -898,11 +903,19 @@ final class Plugin
             }
 
             try {
-                $client->voidInvoice($invoice['id']);
+                $current = $client->voidOrRetrieveInvoice($invoice['id']);
             } catch (ApiException) {
-                if (WooCommerceOrder::invoiceCodeOf($order) === '') {
-                    WooCommerceOrder::restoreInvoice($order, $invoice['id'], is_scalar($invoice['hosted_url'] ?? null) ? (string) $invoice['hosted_url'] : '');
-                }
+                $current = $invoice;
+            }
+
+            if ($current['status'] === 'void' || WooCommerceOrder::invoiceCodeOf($order) !== '') {
+                continue;
+            }
+
+            WooCommerceOrder::restoreInvoice($order, $invoice['id'], is_scalar($invoice['hosted_url'] ?? null) ? (string) $invoice['hosted_url'] : '');
+
+            if (self::settles($attempt['mode'])) {
+                (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $current);
             }
         }
     }
@@ -981,10 +994,16 @@ final class Plugin
      */
     private static function voidInvoice(int $orderId, string $code, ?WC_Order $order, int $attempt, string $mode = ''): void
     {
-        // A store switched to the other mode since still voids the invoice where it lives, rather than being told there is none.
-        $client = ($mode !== '' ? self::gateway()->clientOf($mode) : null) ?? self::gateway()->client();
+        $client = $mode === '' ? self::gateway()->client() : self::gateway()->clientOf($mode);
 
         if ($client === null) {
+            self::noteVoid($order, $code, sprintf(
+                /* translators: 1: invoice code, 2: "live" or "test" */
+                __('VeliraPay invoice %1$s could not be voided because there is no %2$s API key. Check it in the VeliraPay dashboard.', 'velirapay-for-woocommerce'),
+                $code,
+                $mode === '' ? self::gateway()->mode() : $mode,
+            ));
+
             return;
         }
 
@@ -995,9 +1014,13 @@ final class Plugin
             return;
         } catch (ApiException $exception) {
             if ($exception->isConflict()) {
-                self::explainUnvoidable($client, $order, $code, $mode);
+                try {
+                    self::explainUnvoidable($client, $order, $code, $mode);
 
-                return;
+                    return;
+                } catch (ApiException $lookupFailure) {
+                    $exception = $lookupFailure;
+                }
             }
 
             $delay = self::VOID_RETRY_MINUTES[$attempt - 1] ?? null;
@@ -1027,31 +1050,48 @@ final class Plugin
      * WP-Cron once the cancellation is through, or say why an open one stays payable, with a short payment or one still
      * confirming, and on a cancelled order that was never paid, what its being paid does to it. A test invoice once the
      * store is back in live mode is only noted, and a voided one needs nothing said.
+     *
+     * @throws ApiException When the invoice cannot be read after the refused void.
      */
     private static function explainUnvoidable(Client $client, ?WC_Order $order, string $code, string $mode): void
     {
-        try {
-            $invoice = $client->retrieveInvoice($code);
-        } catch (ApiException) {
-            return;
-        }
-
+        $invoice = $client->retrieveInvoice($code);
         $status = $invoice['status'] ?? null;
+        $canReopen = $order instanceof WC_Order && $order->has_status('cancelled') && $order->get_date_paid() === null
+            && $order->get_payment_method() === Gateway::ID && self::settles($mode);
+
+        // A recovered invoice was set aside before the void. Payment may have started while waiting for a retry.
+        if ($canReopen && in_array($status, ['open', 'paid'], true) && WooCommerceOrder::invoiceCodeOf($order) === ''
+            && WooCommerceOrder::invoiceModeOf($order) === $mode && in_array($code, WooCommerceOrder::supersededInvoiceCodesOf($order), true)) {
+            WooCommerceOrder::restoreInvoice($order, $code, is_scalar($invoice['hosted_url'] ?? null) ? (string) $invoice['hosted_url'] : '');
+        }
 
         if ($status === 'paid') {
             if (! $order instanceof WC_Order || (new WooCommerceOrder($order))->isPaid()) {
                 return;
             }
 
-            if (self::settles($mode)) {
-                wp_schedule_single_event(time(), self::SETTLE_HOOK, [$order->get_id()]);
-            } else {
+            if (! self::settles($mode)) {
                 $order->add_order_note(sprintf(
                     /* translators: %s: invoice code */
                     __('VeliraPay reports that test invoice %s was paid, but the store is in live mode now, so this order was not marked paid.', 'velirapay-for-woocommerce'),
                     $code,
                 ));
+
+                return;
             }
+
+            if (WooCommerceOrder::invoiceCodeOf($order) !== $code || $order->get_payment_method() !== Gateway::ID) {
+                self::noteVoid($order, $code, sprintf(
+                    /* translators: %s: invoice code */
+                    __('VeliraPay invoice %s was paid but is no longer the invoice for this order. Check the payment in the VeliraPay dashboard.', 'velirapay-for-woocommerce'),
+                    $code,
+                ));
+
+                return;
+            }
+
+            wp_schedule_single_event(time(), self::SETTLE_HOOK, [$order->get_id()]);
 
             return;
         }
@@ -1060,7 +1100,7 @@ final class Plugin
             return;
         }
 
-        self::noteVoid($order, $code, $order instanceof WC_Order && $order->has_status('cancelled') && $order->get_date_paid() === null && self::settles($mode)
+        self::noteVoid($order, $code, $canReopen && WooCommerceOrder::invoiceCodeOf($order) === $code
             ? sprintf(
                 /* translators: %s: invoice code */
                 __('VeliraPay invoice %s could not be voided: a short payment, or one still confirming, keeps it payable. Check it in the VeliraPay dashboard, where a short payment has to be accepted before it can be refunded. Accepting a short payment brings this order back on hold, and a payment that completes the invoice brings it back to Processing; WooCommerce takes its stock again either way.', 'velirapay-for-woocommerce'),
@@ -1088,11 +1128,12 @@ final class Plugin
     }
 
     /**
-     * Determine if a failure may clear up on its own: VeliraPay could not be reached, was busy or failed.
+     * Determine if a failure may clear up on its own: VeliraPay was unreachable, busy or returned an unreadable answer.
      */
     private static function isTemporary(ApiException $exception): bool
     {
-        return $exception->status === 0 || $exception->status === 429 || $exception->status >= 500;
+        return $exception->status === 0 || ($exception->status >= 200 && $exception->status < 300)
+            || $exception->status === 429 || $exception->status >= 500;
     }
 
     /**
@@ -1109,20 +1150,31 @@ final class Plugin
     }
 
     /**
-     * Determine if an open invoice has a charge a customer is paying: inside its rate lock or with a transfer confirming
-     * (pending), or short of the amount due (underpaid).
+     * A paid charge keeps stock until the invoice catches up. Null means the list was incomplete.
      *
      * @param  array<string, mixed>  $invoice
      */
-    private static function hasPaymentInProgress(array $invoice): bool
+    private static function hasPaymentInProgress(array $invoice): ?bool
     {
-        foreach (is_array($invoice['charges'] ?? null) ? $invoice['charges'] : [] as $charge) {
-            if (is_array($charge) && in_array($charge['status'] ?? null, ['pending', 'underpaid'], true)) {
+        if (! is_array($invoice['charges'] ?? null)) {
+            return null;
+        }
+
+        $complete = true;
+
+        foreach ($invoice['charges'] as $charge) {
+            $status = is_array($charge) ? ($charge['status'] ?? null) : null;
+
+            if (in_array($status, ['pending', 'underpaid', 'paid'], true)) {
                 return true;
+            }
+
+            if (! in_array($status, ['expired', 'canceled'], true)) {
+                $complete = false;
             }
         }
 
-        return false;
+        return $complete ? false : null;
     }
 
     /**

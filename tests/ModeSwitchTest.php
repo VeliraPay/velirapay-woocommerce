@@ -231,6 +231,38 @@ final class ModeSwitchTest extends TestCase
     }
 
     /**
+     * A cancelled order is outside the recurring poll once its one-off recovery has run.
+     */
+    public function test_a_cancelled_order_records_a_failed_write_and_can_be_settled_by_checking_again(): void
+    {
+        $order = new class(1042) extends WC_Order
+        {
+            public bool $fail = true;
+
+            public function payment_complete(mixed $transactionId = ''): bool
+            {
+                return ! $this->fail && parent::payment_complete($transactionId);
+            }
+        };
+        $this->order = $order;
+        $GLOBALS['velirapay_test_orders'] = [1042 => $order];
+        $code = $this->checkOut('live');
+        $this->pay($code);
+        $order->update_status('cancelled');
+        Plugin::voidInvoiceOfCancelledOrder(1042, $order);
+
+        Plugin::settlePaidOrder(1042);
+
+        $this->assertSame('cancelled', $order->get_status());
+        $this->assertStringContainsString('could not save', implode(' ', $this->notes()));
+        $this->assertStringContainsString('Check VeliraPay status', implode(' ', $this->notes()));
+
+        $order->fail = false;
+        Plugin::checkStatus($order);
+        $this->assertSame('processing', $order->get_status());
+    }
+
+    /**
      * A paid invoice that cannot be read again when WP-Cron comes to apply it leaves a note saying how to bring the
      * order back, rather than a cancelled paid order nobody is told of.
      */

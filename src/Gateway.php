@@ -354,7 +354,7 @@ final class Gateway extends WC_Payment_Gateway
     {
         $apiKey = $this->apiKey();
 
-        if (Client::modeOf($apiKey) !== $this->mode()) {
+        if ($apiKey === '') {
             return null;
         }
 
@@ -380,11 +380,14 @@ final class Gateway extends WC_Payment_Gateway
     }
 
     /**
-     * Get the API key of the current mode.
+     * Get the current mode's key, or an empty string if the saved key cannot be used in that mode.
      */
     public function apiKey(): string
     {
-        return trim($this->get_option($this->mode() === 'test' ? 'test_api_key' : 'live_api_key'));
+        $mode = $this->mode();
+        $apiKey = trim($this->get_option($mode === 'test' ? 'test_api_key' : 'live_api_key'));
+
+        return Client::modeOf($apiKey) === $mode ? $apiKey : '';
     }
 
     /**
@@ -531,6 +534,32 @@ final class Gateway extends WC_Payment_Gateway
     }
 
     /**
+     * Strip the spaces and invisible characters VeliraPay trims from the ends of a text it stores, such as a no-break or
+     * ideographic space, so an invoice is still recognised by the details it was asked for with.
+     */
+    private static function asStored(mixed $value): mixed
+    {
+        if (! is_string($value)) {
+            return $value;
+        }
+
+        $edge = '[\s\p{Z}\p{Cf}\x{034F}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{2800}\x{3164}\x{FFA0}\x{1D159}]';
+
+        return preg_replace('/^'.$edge.'+|'.$edge.'+$/u', '', $value) ?? $value;
+    }
+
+    /**
+     * Check that the total can be compared with the order's.
+     *
+     * @param  array<array-key, mixed>  $invoice
+     */
+    private static function hasInvoiceTotal(array $invoice): bool
+    {
+        return is_string($invoice['amount'] ?? null) && WooCommerceOrder::invoiceAmount($invoice['amount']) !== ''
+            && is_string($invoice['currency'] ?? null) && $invoice['currency'] !== '';
+    }
+
+    /**
      * Get the order's open invoice, or create one.
      *
      * @return array<string, mixed>
@@ -545,7 +574,7 @@ final class Gateway extends WC_Payment_Gateway
             $this->resolveAttempt($order);
         }
 
-        $amount = wc_format_decimal($order->get_total(), 2);
+        $amount = WooCommerceOrder::orderAmount((string) $order->get_total());
         $currency = $order->get_currency();
         $code = WooCommerceOrder::invoiceCodeOf($order);
         $existing = $code !== '' ? $client->retrieveInvoice($code) : null;
@@ -557,14 +586,22 @@ final class Gateway extends WC_Payment_Gateway
             return $existing;
         }
 
+        // Missing totals cannot tell us whether the order changed and its invoice should be voided.
+        if ($existing !== null && $status === 'open' && (! self::hasInvoiceTotal($existing)
+            || ! is_string($existing['hosted_url'] ?? null) || $existing['hosted_url'] === '')) {
+            throw new ApiException('The VeliraPay API returned an incomplete checkout invoice.', 200);
+        }
+
         $name = trim($order->get_formatted_billing_full_name());
         $email = $this->customerEmail($order);
         $billing = self::billingDetails($order);
         $customer = self::customerHash($name, $email, $billing);
-        $sameAmount = ($existing['amount'] ?? null) === $amount && ($existing['currency'] ?? null) === $currency;
+        $sameAmount = WooCommerceOrder::invoiceAmount($existing['amount'] ?? null) === $amount && ($existing['currency'] ?? null) === $currency;
 
         // One made before who it was made out to was kept is reused while its amount matches, as it always was.
         if ($existing !== null && $status === 'open' && $sameAmount && in_array(WooCommerceOrder::invoiceCustomerOf($order), ['', $customer], true)) {
+            (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $existing);
+
             return $existing;
         }
 
@@ -573,8 +610,12 @@ final class Gateway extends WC_Payment_Gateway
             throw new InvalidArgumentException(esc_html__('please enter your billing name or email address to pay.', 'velirapay-for-woocommerce'));
         }
 
-        if ($existing !== null && $status === 'open' && ! $this->voidOutdated($client, $order, $code, $existing, $sameAmount)) {
-            return $existing;
+        if ($existing !== null && $status === 'open') {
+            $kept = $this->voidOutdated($client, $order, $code, $existing, $sameAmount);
+
+            if ($kept !== null) {
+                return $kept;
+            }
         }
 
         // An invoice that can no longer be paid is set aside before it is replaced, as an outdated one is before its void.
@@ -655,16 +696,18 @@ final class Gateway extends WC_Payment_Gateway
             throw self::undecided();
         }
 
+        $customer = $found === [] ? '' : $this->recoveredCustomer($order, $attempt['body']);
+
         foreach ($found as $invoice) {
             if ($invoice['status'] === 'open') {
-                WooCommerceOrder::setInvoiceAside($order, $invoice['id'], $attempt['mode']);
+                WooCommerceOrder::setInvoiceAside($order, $invoice['id'], $attempt['mode'], $customer);
             }
         }
 
         // Remembered after the open ones are set aside, since setting one aside clears the order's own.
         foreach ($found as $invoice) {
             if ($invoice['status'] === 'paid') {
-                WooCommerceOrder::rememberInvoice($order, $invoice, $attempt['mode']);
+                WooCommerceOrder::rememberInvoice($order, $invoice, $attempt['mode'], $customer);
             }
         }
 
@@ -722,14 +765,20 @@ final class Gateway extends WC_Payment_Gateway
             return;
         }
 
-        $sent = self::decoded($attempt['body']);
+        WooCommerceOrder::rememberInvoice($order, $invoice, $attempt['mode'], $this->recoveredCustomer($order, $attempt['body']));
+    }
+
+    /**
+     * Keep an invoice recovered by checkout or polling unless the receipt address changed.
+     */
+    private function recoveredCustomer(WC_Order $order, string $body): string
+    {
+        $sent = self::decoded($body);
         $email = $this->customerEmail($order);
 
-        $madeOutTo = ($sent['customer_email'] ?? '') === $email
+        return ($sent['customer_email'] ?? '') === $email
             ? self::customerHash(trim($order->get_formatted_billing_full_name()), $email, self::billingDetails($order))
             : self::customerHash(is_string($sent['customer_name'] ?? null) ? $sent['customer_name'] : '', is_string($sent['customer_email'] ?? null) ? $sent['customer_email'] : '', array_intersect_key($sent, array_flip(self::BILLING_FIELDS)));
-
-        WooCommerceOrder::rememberInvoice($order, $invoice, $attempt['mode'], $madeOutTo);
     }
 
     /**
@@ -996,7 +1045,17 @@ final class Gateway extends WC_Payment_Gateway
     {
         for ($try = 1; ; $try++) {
             try {
-                return $client->createInvoice($body, $key);
+                $invoice = $client->createInvoice($body, $key);
+                $sent = self::decoded($body);
+
+                // A replay belongs to the original request, even if the order has changed since.
+                if (! in_array($invoice['status'] ?? null, ['open', 'paid'], true) || ! self::hasInvoiceTotal($invoice)
+                    || WooCommerceOrder::invoiceAmount($invoice['amount']) !== WooCommerceOrder::invoiceAmount($sent['amount'] ?? null)
+                    || $invoice['currency'] !== ($sent['currency'] ?? null)) {
+                    throw new ApiException('The VeliraPay API returned an invoice that does not match the checkout request.', 201);
+                }
+
+                return $invoice;
             } catch (ApiException $exception) {
                 if (! $exception->isConflict() || $exception->outcomeUnknown() || $try >= 3) {
                     throw $exception;
@@ -1032,7 +1091,7 @@ final class Gateway extends WC_Payment_Gateway
      * could fit it was read.
      *
      * The invoices are read without a status, so one paid while they are read is not missed, a page of a hundred at a
-     * time. The request's own body tells its invoice: the customer it was searched by, the amount and currency, the memo
+     * time. The request's own body tells its invoice: the exact customer name and email, the amount and currency, the memo
      * and the return addresses. An invoice the order already knows is never it.
      *
      * @param  array{key: string, mode: string, time: int, sent: int, replaced: string, body: string}  $attempt
@@ -1042,9 +1101,10 @@ final class Gateway extends WC_Payment_Gateway
      */
     private function invoicesFitting(WC_Order $order, Client $client, array $attempt): array
     {
-        // What VeliraPay sends back is sanitized as it is decoded, so the details are compared the way they come back.
-        $sent = Payload::sanitize(self::decoded($attempt['body']));
-        $term = $sent['customer_email'] ?? $sent['customer_name'] ?? '';
+        // Search the original text at VeliraPay, then compare the details as WordPress sanitizes them on the way back.
+        $original = self::decoded($attempt['body']);
+        $term = $original['customer_email'] ?? $original['customer_name'] ?? '';
+        $sent = Payload::sanitize($original);
         $known = [WooCommerceOrder::invoiceCodeOf($order), ...WooCommerceOrder::supersededInvoiceCodesOf($order)];
         $found = [];
         $complete = false;
@@ -1054,8 +1114,20 @@ final class Gateway extends WC_Payment_Gateway
             $complete = count($listed) < Client::LISTED;
 
             foreach ($listed as $invoice) {
-                foreach (['amount', 'currency', 'memo', 'success_url', 'cancel_url'] as $field) {
-                    if (($invoice[$field] ?? null) !== ($sent[$field] ?? null)) {
+                if (! self::hasInvoiceTotal($invoice)) {
+                    throw self::undecided();
+                }
+
+                if (WooCommerceOrder::invoiceAmount($invoice['amount']) !== WooCommerceOrder::invoiceAmount($sent['amount'] ?? null)) {
+                    continue;
+                }
+
+                foreach (['currency', 'memo', 'success_url', 'cancel_url', 'customer_name', 'customer_email'] as $field) {
+                    if (isset($sent[$field]) && ! array_key_exists($field, $invoice)) {
+                        throw self::undecided();
+                    }
+
+                    if (self::asStored($invoice[$field] ?? null) !== self::asStored($sent[$field] ?? null)) {
                         continue 2;
                     }
                 }
@@ -1063,14 +1135,21 @@ final class Gateway extends WC_Payment_Gateway
                 $code = $invoice['id'] ?? null;
                 $status = $invoice['status'] ?? null;
 
-                if (is_string($code) && $code !== '' && ($status === 'open' || $status === 'paid') && ! in_array($code, $known, true)) {
+                if (! is_string($code) || $code === '' || in_array($code, $known, true) || ($found[$code]['status'] ?? null) === 'paid') {
+                    continue;
+                }
+
+                // A new invoice can push the same match onto the next page, where its status may have changed.
+                if ($status === 'void') {
+                    unset($found[$code]);
+                } elseif ($status === 'open' || $status === 'paid') {
                     /** @var array{id: non-empty-string, status: 'open'|'paid', ...<string, mixed>} $invoice */
-                    $found[] = $invoice;
+                    $found[$code] = $invoice;
                 }
             }
         }
 
-        return [$found, $complete];
+        return [array_values($found), $complete];
     }
 
     /**
@@ -1094,31 +1173,35 @@ final class Gateway extends WC_Payment_Gateway
     }
 
     /**
-     * Void an invoice the order has outgrown, in its amount or in who it is made out to, returning false when it must be
-     * kept because a payment to it is on its way.
-     *
-     * It is set aside first, since VeliraPay announces the void at once, before the new invoice is remembered; one that
-     * could not be voided is the order's own again. Once voided it stays aside, even if no new invoice can be created.
+     * Void an outdated invoice or return the invoice a payment kept.
      *
      * @param  array<string, mixed>  $invoice  The invoice as the API last described it.
      * @param  bool  $sameAmount  Whether only the customer's details changed, the amount and currency still matching.
+     * @return array<string, mixed>|null
      *
      * @throws ApiException when it could not be voided for another reason, so it is not left payable beside a new one.
      */
-    private function voidOutdated(Client $client, WC_Order $order, string $code, array $invoice, bool $sameAmount): bool
+    private function voidOutdated(Client $client, WC_Order $order, string $code, array $invoice, bool $sameAmount): ?array
     {
+        // A void's webhook can arrive before the API answers.
         WooCommerceOrder::setInvoiceAside($order, $code);
 
         try {
-            $client->voidInvoice($code);
-
-            return true;
-        } catch (ApiException $exception) {
-            WooCommerceOrder::restoreInvoice($order, $code, is_scalar($invoice['hosted_url'] ?? null) ? (string) $invoice['hosted_url'] : '');
-
-            if (! $exception->isConflict()) {
-                throw $exception;
+            $current = $client->voidOrRetrieveInvoice($code);
+        } finally {
+            if (($current['status'] ?? null) !== 'void') {
+                WooCommerceOrder::restoreInvoice($order, $code, is_scalar($invoice['hosted_url'] ?? null) ? (string) $invoice['hosted_url'] : '');
             }
+        }
+
+        if ($current['status'] === 'void') {
+            return null;
+        }
+
+        (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $current);
+
+        if ($current['status'] === 'paid') {
+            return $current;
         }
 
         $order->add_order_note($sameAmount
@@ -1131,10 +1214,10 @@ final class Gateway extends WC_Payment_Gateway
                 /* translators: 1: invoice code, 2: order total and currency */
                 __('The order now comes to %2$s, but VeliraPay invoice %1$s already has a payment on its way, so it was kept rather than replaced. Check the amount once it is paid.', 'velirapay-for-woocommerce'),
                 $code,
-                wc_format_decimal($order->get_total(), 2).' '.$order->get_currency(),
+                WooCommerceOrder::orderAmount((string) $order->get_total()).' '.$order->get_currency(),
             ));
 
-        return false;
+        return $invoice;
     }
 
     /**
@@ -1166,7 +1249,7 @@ final class Gateway extends WC_Payment_Gateway
 
         try {
             $client->request('GET', 'account');
-            $client->request('GET', 'invoices?per_page=1');
+            $client->request('GET', 'invoices?per_page=1', expectList: true);
         } catch (ApiException $exception) {
             if ($exception->status === 0 || $exception->status === 429 || $exception->status >= 500) {
                 return;

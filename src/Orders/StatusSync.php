@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace VeliraPay\WooCommerce\Orders;
 
+use VeliraPay\WooCommerce\Plugin;
+
 defined('ABSPATH') || exit;
 
 /**
@@ -86,14 +88,14 @@ final class StatusSync
                 $due,
                 $code,
             )),
-            'charge.payment_detected' => $this->hold($order, sprintf(
+            'charge.payment_detected' => $this->holdWhileUnpaid($order, sprintf(
                 /* translators: 1: amount, 2: coin, 3: charge code */
                 __('Payment of %1$s %2$s seen on chain, waiting for confirmations (charge %3$s).', 'velirapay-for-woocommerce'),
                 $seen,
                 $asset,
                 $code,
             ), detectedCharge: $code),
-            'charge.underpaid' => $this->hold($order, self::comesBack($order)
+            'charge.underpaid' => $this->holdWhileUnpaid($order, self::comesBack($order)
                 ? sprintf(
                     /* translators: 1: amount received, 2: amount due, 3: coin, 4: charge code */
                     __('Underpaid: %1$s of %2$s %3$s received (charge %4$s). A top-up in time completes this cancelled order. Accepting a short or late payment in the VeliraPay dashboard, as required before a refund, brings it back on hold. Either way WooCommerce takes its stock again.', 'velirapay-for-woocommerce'),
@@ -150,34 +152,96 @@ final class StatusSync
                         $asset,
                         $code,
                     ))),
-            'charge.refunded' => $order->addNote(sprintf(
-                /* translators: 1: charge code, 2: amount, 3: coin */
-                __('A refund was recorded on charge %1$s: %2$s %3$s refunded in total.', 'velirapay-for-woocommerce'),
-                $code,
-                self::amount($charge['refunded_amount'] ?? null),
-                $asset,
-            )),
-            'payout.sent' => $order->addNote(sprintf(
-                /* translators: 1: charge code, 2: amount, 3: coin, 4: transaction hash */
-                __('Your share of charge %1$s is on its way: %2$s %3$s in transaction %4$s.', 'velirapay-for-woocommerce'),
-                $code,
-                self::amount($payout['sent_amount'] ?? null),
-                $asset,
-                self::text($payout['payout_txid'] ?? null),
-            )),
-            'payout.confirmed' => $order->addNote(sprintf(
-                /* translators: 1: charge code, 2: amount, 3: coin */
-                __('Your share of charge %1$s has reached your wallet: %2$s %3$s.', 'velirapay-for-woocommerce'),
-                $code,
-                self::amount($payout['sent_amount'] ?? null),
-                $asset,
-            )),
+            'charge.refunded' => $this->noteRefund($order, $code, $asset, self::amount($charge['refunded_amount'] ?? null)),
+            'payout.sent', 'payout.confirmed' => $this->notePayout($order, $event, $code, $asset, $payout),
             default => $order->addNote(sprintf(
                 /* translators: %s: event type */
                 __('VeliraPay event %s received.', 'velirapay-for-woocommerce'),
                 $event,
             )),
         };
+    }
+
+    /**
+     * Refund events carry the total so far, which an earlier delivery must never lower.
+     */
+    private function noteRefund(Order $order, string $code, string $asset, string $total): void
+    {
+        $prefix = 'refunded:'.$code.':';
+
+        foreach ($order->handledEvents() as $event) {
+            if (! str_starts_with($event, $prefix)) {
+                continue;
+            }
+
+            // Compare whole digit counts first, then the decimals as text to keep every fraction of a coin.
+            $previous = substr($event, strlen($prefix));
+            $digits = strcspn($previous, '.') <=> strcspn($total, '.');
+            if ($digits > 0 || ($digits === 0 && strcmp($previous, $total) >= 0)) {
+                return;
+            }
+        }
+
+        $order->addNote(sprintf(
+            /* translators: 1: charge code, 2: amount, 3: coin */
+            __('A refund was recorded on charge %1$s: %2$s %3$s refunded in total.', 'velirapay-for-woocommerce'),
+            $code,
+            $total,
+            $asset,
+        ));
+
+        if ($code !== '') {
+            $order->rememberEvent($prefix.$total);
+        }
+    }
+
+    /**
+     * A broadcast can arrive after its confirmation. A replacement transaction has its own hash.
+     *
+     * @param  array<array-key, mixed>  $payout
+     */
+    private function notePayout(Order $order, string $event, string $code, string $asset, array $payout): void
+    {
+        $txid = self::text($payout['payout_txid'] ?? null);
+        $sent = self::text($payout['sent_amount'] ?? null);
+        $confirmed = 'payout-confirmed:'.$code.':'.$txid;
+
+        if ($order->hasHandledEvent($confirmed)) {
+            return;
+        }
+
+        $order->addNote(match (true) {
+            $event === 'payout.sent' && $sent === '' => sprintf(
+                /* translators: 1: charge code, 2: transaction hash */
+                __('Your share of charge %1$s is on its way in transaction %2$s.', 'velirapay-for-woocommerce'),
+                $code,
+                $txid,
+            ),
+            $event === 'payout.sent' => sprintf(
+                /* translators: 1: charge code, 2: amount, 3: coin, 4: transaction hash */
+                __('Your share of charge %1$s is on its way: %2$s %3$s in transaction %4$s.', 'velirapay-for-woocommerce'),
+                $code,
+                self::amount($sent),
+                $asset,
+                $txid,
+            ),
+            $sent === '' => sprintf(
+                /* translators: %s: charge code */
+                __('Your share of charge %s has reached your wallet.', 'velirapay-for-woocommerce'),
+                $code,
+            ),
+            default => sprintf(
+                /* translators: 1: charge code, 2: amount, 3: coin */
+                __('Your share of charge %1$s has reached your wallet: %2$s %3$s.', 'velirapay-for-woocommerce'),
+                $code,
+                self::amount($sent),
+                $asset,
+            ),
+        });
+
+        if ($event === 'payout.confirmed' && $code !== '' && $txid !== '') {
+            $order->rememberEvent($confirmed);
+        }
     }
 
     /**
@@ -194,7 +258,9 @@ final class StatusSync
         $transfer = is_array($data['transaction'] ?? null) ? $data['transaction'] : [];
         $number = self::text($invoice['number'] ?? (is_array($charge['invoice'] ?? null) ? ($charge['invoice']['number'] ?? null) : null));
         $asset = self::coin($charge['asset'] ?? null);
-        $seen = self::amount($transfer['amount'] ?? $charge['asset_amount'] ?? null);
+        $seen = self::amount($event === 'charge.underpaid'
+            ? ($charge['received_amount'] ?? null)
+            : ($transfer['amount'] ?? $charge['asset_amount'] ?? null));
 
         match ($event) {
             'invoice.paid' => $this->holdForSupersededPayment($order, $invoice, $number),
@@ -218,7 +284,7 @@ final class StatusSync
     private function holdForSupersededPayment(Order $order, array $invoice, string $number): void
     {
         $charge = self::chargeWithStatus($invoice, 'paid');
-        $paid = trim(self::money($invoice['amount'] ?? null).' '.self::text($invoice['currency'] ?? null));
+        $paid = trim(WooCommerceOrder::invoiceAmount($invoice['amount'] ?? null).' '.self::text($invoice['currency'] ?? null));
 
         if ($order->isPaid()) {
             $order->addNote(sprintf(
@@ -248,11 +314,28 @@ final class StatusSync
      */
     public function applyInvoice(Order $order, array $invoice): void
     {
-        match ($invoice['status'] ?? null) {
-            'paid' => $this->markPaid($order, $invoice),
-            'void' => $this->cancel($order, __('The VeliraPay invoice was voided and can no longer be paid.', 'velirapay-for-woocommerce')),
-            default => $this->holdIfUnderpaid($order, $invoice),
-        };
+        try {
+            match ($invoice['status'] ?? null) {
+                'paid' => $this->markPaid($order, $invoice),
+                'void' => $this->voided($order, $invoice),
+                default => $this->holdIfUnderpaid($order, $invoice),
+            };
+        } catch (\RuntimeException $exception) {
+            $code = self::text($invoice['code'] ?? $invoice['id'] ?? null);
+            wc_get_logger()->error(sprintf('Invoice %s: %s', $code, $exception->getMessage()), ['source' => Plugin::LOG_SOURCE]);
+
+            if (($invoice['status'] ?? null) === 'paid' && $order->status() === 'cancelled') {
+                try {
+                    $order->addNote(sprintf(
+                        /* translators: %s: invoice code */
+                        __('VeliraPay invoice %s is paid, but WooCommerce could not save the change to this cancelled order. Use "Check VeliraPay status" to try again.', 'velirapay-for-woocommerce'),
+                        $code,
+                    ));
+                } catch (\RuntimeException $noteFailure) {
+                    wc_get_logger()->error(sprintf('Invoice %s: %s', $code, $noteFailure->getMessage()), ['source' => Plugin::LOG_SOURCE]);
+                }
+            }
+        }
     }
 
     /**
@@ -286,8 +369,8 @@ final class StatusSync
                 __('VeliraPay invoice %1$s was paid (charge %2$s), but it was for %3$s and the order now comes to %4$s, so it was not marked paid. Check the payment before fulfilling the order.', 'velirapay-for-woocommerce'),
                 $number,
                 $charge,
-                trim(self::money($invoice['amount'] ?? null).' '.self::text($invoice['currency'] ?? null)),
-                trim(self::money($order->total()).' '.$order->currency()),
+                trim(WooCommerceOrder::invoiceAmount($invoice['amount'] ?? null).' '.self::text($invoice['currency'] ?? null)),
+                trim(WooCommerceOrder::orderAmount($order->total()).' '.$order->currency()),
             );
 
             if ($order->status() === 'cancelled') {
@@ -520,6 +603,10 @@ final class StatusSync
         if ($order->status() === 'on-hold') {
             $order->addNote($note);
 
+            if ($detectedCharge !== '' && ! $order->hasHandledEvent('detected:'.$detectedCharge) && $this->hasOpenDetection($order)) {
+                $order->rememberEvent('detected:'.$detectedCharge);
+            }
+
             // Held for more than a transfer seen on chain, so the order stays held should that transfer never confirm.
             if ($detectedCharge === '' && ! $order->hasHandledEvent('held')) {
                 $order->rememberEvent('held');
@@ -563,7 +650,8 @@ final class StatusSync
             && $order->status() === 'on-hold'
             && ! $order->isPaid()
             && $order->hasHandledEvent('detected:'.$code)
-            && ! $order->hasHandledEvent('held');
+            && ! $order->hasHandledEvent('held')
+            && ! $this->hasOpenDetection($order);
 
         if (! $neverConfirmed) {
             $order->addNote($note);
@@ -615,10 +703,10 @@ final class StatusSync
     /**
      * Put an order still waiting for payment on hold, and only note it on any other, a cancelled one included.
      */
-    private function holdWhileUnpaid(Order $order, string $note): void
+    private function holdWhileUnpaid(Order $order, string $note, string $detectedCharge = ''): void
     {
         if (in_array($order->status(), self::UNPAID_STATUSES, true)) {
-            $this->hold($order, $note);
+            $this->hold($order, $note, $detectedCharge);
 
             return;
         }
@@ -635,11 +723,16 @@ final class StatusSync
     {
         $charge = self::chargeWithStatus($invoice, 'underpaid');
 
-        if ($charge === '' || $order->isPaid() || ! in_array($order->status(), ['pending', 'failed'], true)) {
+        if ($charge === '' || $order->isPaid() || ! in_array($order->status(), self::UNPAID_STATUSES, true)) {
             return;
         }
 
-        $order->setStatus('on-hold', sprintf(
+        // A hold for an unconfirmed transfer must survive that transfer disappearing once a short payment is known.
+        if ($order->status() === 'on-hold' && ($order->hasHandledEvent('held') || ! $this->hasOpenDetection($order))) {
+            return;
+        }
+
+        $this->hold($order, sprintf(
             /* translators: %s: charge code */
             __('Charge %s is underpaid. Check it in the VeliraPay dashboard.', 'velirapay-for-woocommerce'),
             $charge,
@@ -653,19 +746,11 @@ final class StatusSync
      */
     private static function covers(array $invoice, Order $order): bool
     {
-        $amount = self::money($invoice['amount'] ?? null);
+        $amount = WooCommerceOrder::invoiceAmount($invoice['amount'] ?? null);
 
         return $amount !== ''
-            && $amount === self::money($order->total())
+            && $amount === WooCommerceOrder::orderAmount($order->total())
             && strtoupper(self::text($invoice['currency'] ?? null)) === strtoupper($order->currency());
-    }
-
-    /**
-     * Get a fiat amount with two decimals, such as "49.90", or an empty string when it is not a number.
-     */
-    private static function money(mixed $value): string
-    {
-        return is_numeric($value) ? number_format((float) $value, 2, '.', '') : '';
     }
 
     /**
@@ -745,5 +830,21 @@ final class StatusSync
         }
 
         return $amount === '' ? '0' : $amount;
+    }
+
+    /**
+     * Check whether another charge still needs this hold.
+     */
+    private function hasOpenDetection(Order $order): bool
+    {
+        $events = array_flip($order->handledEvents());
+
+        foreach ($events as $event => $index) {
+            if (str_starts_with((string) $event, 'detected:') && ! isset($events['closed-empty:'.substr((string) $event, 9)])) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

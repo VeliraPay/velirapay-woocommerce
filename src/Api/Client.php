@@ -87,7 +87,14 @@ final class Client
      */
     public function createInvoice(array|string $params, string $idempotencyKey): array
     {
-        return $this->request('POST', 'invoices', $params, $idempotencyKey);
+        $invoice = $this->request('POST', 'invoices', $params, $idempotencyKey);
+
+        if (! is_string($invoice['id'] ?? null) || $invoice['id'] === ''
+            || ! is_string($invoice['hosted_url'] ?? null) || $invoice['hosted_url'] === '') {
+            throw new ApiException('The VeliraPay API returned an incomplete checkout invoice.', 201);
+        }
+
+        return $invoice;
     }
 
     /**
@@ -109,7 +116,17 @@ final class Client
      */
     public function retrieveInvoice(string $code): array
     {
-        return $this->request('GET', 'invoices/'.self::segment($code));
+        $invoice = $this->request('GET', 'invoices/'.self::segment($code));
+
+        if (($invoice['id'] ?? null) !== $code || ! in_array($invoice['status'] ?? null, ['open', 'paid', 'void'], true)) {
+            throw new ApiException('The VeliraPay API did not return the requested invoice and its status.', 200);
+        }
+
+        if ($invoice['status'] === 'paid' && ! Payload::hasPaymentDetails($invoice)) {
+            throw new ApiException('The VeliraPay API did not identify the charge that paid the invoice.', 200);
+        }
+
+        return $invoice;
     }
 
     /**
@@ -122,9 +139,42 @@ final class Client
      */
     public function invoicesMatching(string $search, int $page): array
     {
-        $invoices = $this->request('GET', 'invoices?'.http_build_query(['search' => $search, 'per_page' => self::LISTED, 'page' => $page], '', '&', PHP_QUERY_RFC3986));
+        $invoices = $this->request('GET', 'invoices?'.http_build_query(['search' => $search, 'per_page' => self::LISTED, 'page' => $page], '', '&', PHP_QUERY_RFC3986), expectList: true);
 
-        return array_values(array_filter($invoices, 'is_array'));
+        // A shorter page ends the search, so dropping even one unreadable row could hide a paid invoice.
+        $byCode = [];
+
+        foreach ($invoices as $invoice) {
+            if (! is_array($invoice) || ! is_string($invoice['id'] ?? null) || $invoice['id'] === ''
+                || isset($byCode[$invoice['id']]) || ! in_array($invoice['status'] ?? null, ['open', 'paid', 'void'], true)
+                || ($invoice['status'] === 'paid' && ! Payload::hasPaymentDetails($invoice))) {
+                throw new ApiException('The VeliraPay API returned an unreadable invoice list.', 200);
+            }
+
+            $byCode[$invoice['id']] = $invoice;
+        }
+
+        return array_values($byCode);
+    }
+
+    /**
+     * A 409 may mean an invoice was paid, already voided or still being paid.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws ApiException
+     */
+    public function voidOrRetrieveInvoice(string $code): array
+    {
+        try {
+            return $this->voidInvoice($code);
+        } catch (ApiException $exception) {
+            if (! $exception->isConflict()) {
+                throw $exception;
+            }
+
+            return $this->retrieveInvoice($code);
+        }
     }
 
     /**
@@ -136,7 +186,13 @@ final class Client
      */
     public function voidInvoice(string $code): array
     {
-        return $this->request('POST', 'invoices/'.self::segment($code).'/void');
+        $invoice = $this->request('POST', 'invoices/'.self::segment($code).'/void');
+
+        if (($invoice['id'] ?? null) !== $code || ($invoice['status'] ?? null) !== 'void') {
+            throw new ApiException('The VeliraPay API did not confirm that the invoice was voided.', 200);
+        }
+
+        return $invoice;
     }
 
     /**
@@ -150,7 +206,7 @@ final class Client
      */
     public function listAssets(string $currency, int $timeout = self::TIMEOUT): array
     {
-        return $this->request('GET', 'assets?currency='.rawurlencode($currency), timeout: $timeout);
+        return $this->request('GET', 'assets?currency='.rawurlencode($currency), timeout: $timeout, expectList: true);
     }
 
     /**
@@ -158,11 +214,12 @@ final class Client
      *
      * @param  array<string, mixed>|string|null  $body  The body, or the JSON it was encoded to, sent byte for byte.
      * @param  int  $timeout  How many seconds the request may take.
-     * @return array<string, mixed>
+     * @param  bool  $expectList  Require a JSON array, since an empty object must not end invoice recovery.
+     * @return ($expectList is true ? list<mixed> : array<string, mixed>)
      *
      * @throws ApiException
      */
-    public function request(string $method, string $path, array|string|null $body = null, ?string $idempotencyKey = null, int $timeout = self::TIMEOUT): array
+    public function request(string $method, string $path, array|string|null $body = null, ?string $idempotencyKey = null, int $timeout = self::TIMEOUT, bool $expectList = false): array
     {
         $headers = [
             'Authorization' => 'Bearer '.$this->apiKey,
@@ -183,8 +240,8 @@ final class Client
         $url = rtrim($this->baseUrl, '/').'/v1/'.ltrim($path, '/');
         $response = ($this->transport)($method, $url, $headers, $encoded, $timeout);
 
-        $decoded = json_decode($response['body'], true);
-        $decoded = is_array($decoded) ? Payload::sanitize($decoded) : [];
+        $answer = json_decode($response['body']);
+        $decoded = $answer instanceof \stdClass ? Payload::sanitize((array) $answer) : [];
 
         if ($response['status'] < 200 || $response['status'] >= 300) {
             // Built before the throw, whose arguments are checked for escaping: fromResponse() escapes the API's message itself.
@@ -195,8 +252,14 @@ final class Client
 
         $data = $decoded['data'] ?? null;
 
-        if (! is_array($data)) {
+        $raw = $answer instanceof \stdClass ? ($answer->data ?? null) : null;
+
+        if (! is_array($data) || ! ($expectList ? is_array($raw) : $raw instanceof \stdClass)) {
             throw new ApiException('The VeliraPay API answered without the expected object.', (int) $response['status']);
+        }
+
+        if ($expectList) {
+            return array_values($data);
         }
 
         /** @var array<string, mixed> $data */

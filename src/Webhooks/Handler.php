@@ -116,7 +116,11 @@ final class Handler
         // A live order is settled whatever mode the gateway was switched to since, a test one only while it is in test mode, and one made before its mode was kept only in the gateway's mode.
         if ($mode !== $this->mode && ($order->invoiceMode() === '' || $mode === 'test')) {
             if ($order->invoiceMode() !== '' && $event === 'invoice.paid' && ! $superseded && ! $order->isPaid() && ($eventId === null || ! $order->hasHandledEvent($eventId))) {
-                $this->noteTestPaymentInLiveMode($order, $code);
+                try {
+                    $this->noteTestPaymentInLiveMode($order, $code);
+                } catch (\RuntimeException) {
+                    return self::answer(503, 'WooCommerce could not save the order. Try again.');
+                }
             }
 
             return self::answer(200, sprintf('Ignored: the gateway is in %s mode.', $this->mode));
@@ -129,24 +133,28 @@ final class Handler
         // A delivery stored before VeliraPay said how a charge became paid cannot tell an accepted short payment from a
         // full one, so the invoice of an order it could complete is read as it is now. While it cannot be read the order is left as it is and the delivery
         // refused, so VeliraPay sends it again later rather than the order being fulfilled on a guess.
-        if ($event === 'invoice.paid' && ! $superseded && ! self::saysHowItWasPaid($data['invoice'] ?? null)) {
+        if ($event === 'invoice.paid' && ! $superseded && ! Payload::hasPaymentDetails($data['invoice'] ?? null, requireAcceptance: true)) {
             $current = $this->currentInvoice === null ? null : ($this->currentInvoice)($code, $mode);
 
-            if ($current === null || ($current['status'] ?? null) !== 'paid') {
+            if (! Payload::hasPaymentDetails($current, requireAcceptance: true)) {
                 return self::answer(503, sprintf('Invoice %s could not be read to see how it was paid. Send the delivery again later.', $code));
             }
 
             $data['invoice'] = $current;
         }
 
-        if ($superseded) {
-            $this->sync->applySupersededEvent($order, $event, $data);
-        } else {
-            $this->sync->applyEvent($order, $event, $data);
-        }
+        try {
+            if ($superseded) {
+                $this->sync->applySupersededEvent($order, $event, $data);
+            } else {
+                $this->sync->applyEvent($order, $event, $data);
+            }
 
-        if ($eventId !== null) {
-            $order->rememberEvent($eventId);
+            if ($eventId !== null) {
+                $order->rememberEvent($eventId);
+            }
+        } catch (\RuntimeException) {
+            return self::answer(503, 'WooCommerce could not save the order. Try again.');
         }
 
         return self::answer(200, sprintf($superseded ? 'Handled %s for invoice %s, which the order has replaced.' : 'Handled %s for invoice %s.', $event, $code));
@@ -170,20 +178,6 @@ final class Handler
             $code,
         ));
         $order->rememberEvent($marker);
-    }
-
-    /**
-     * Determine if an invoice names, for every charge that paid it, whether the merchant accepted the payment.
-     */
-    private static function saysHowItWasPaid(mixed $invoice): bool
-    {
-        foreach (is_array($invoice) && is_array($invoice['charges'] ?? null) ? $invoice['charges'] : [] as $charge) {
-            if (is_array($charge) && ($charge['status'] ?? null) === 'paid' && ! array_key_exists('accepted_at', $charge)) {
-                return false;
-            }
-        }
-
-        return is_array($invoice);
     }
 
     /**

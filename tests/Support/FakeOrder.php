@@ -145,4 +145,12 @@ final class FakeOrder implements Order
     {
         $this->events[] = $eventId;
     }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function handledEvents(): array
+    {
+        return $this->events;
+    }
 }

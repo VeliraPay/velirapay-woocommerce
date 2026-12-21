@@ -68,6 +68,30 @@ final class WooCommerceOrder implements Order
     public function __construct(private WC_Order $order) {}
 
     /**
+     * Read a fiat amount in exact cents, or return an empty string for an invalid invoice total.
+     */
+    public static function invoiceAmount(mixed $value): string
+    {
+        if (! is_numeric($value) || preg_match('/^(\d+)(?:\.(\d{1,2})0*)?$/D', (string) $value, $parts) !== 1) {
+            return '';
+        }
+
+        $whole = ltrim($parts[1], '0');
+
+        return ($whole === '' ? '0' : $whole).'.'.str_pad($parts[2] ?? '', 2, '0');
+    }
+
+    /**
+     * Let WooCommerce round a store total only when it has fractions of a cent.
+     */
+    public static function orderAmount(string $total): string
+    {
+        $amount = self::invoiceAmount($total);
+
+        return $amount === '' && is_numeric($total) ? wc_format_decimal($total, 2) : $amount;
+    }
+
+    /**
      * Get the code of the invoice created for an order, or an empty string.
      */
     public static function invoiceCodeOf(WC_Order $order): string
@@ -226,8 +250,9 @@ final class WooCommerceOrder implements Order
      * taken for the order's own, and polling leaves the order alone until a new invoice is remembered.
      *
      * @param  string  $mode  The mode it was made in, kept for an invoice the order never remembered, whose news is only applied in that mode, or an empty string.
+     * @param  string  $customer  The customer hash to keep if a recovered invoice could not be voided.
      */
-    public static function setInvoiceAside(WC_Order $order, string $code, string $mode = ''): void
+    public static function setInvoiceAside(WC_Order $order, string $code, string $mode = '', string $customer = ''): void
     {
         if (! in_array($code, self::supersededInvoiceCodesOf($order), true)) {
             $order->add_meta_data(self::SUPERSEDED_INVOICE_CODE_META, $code);
@@ -235,6 +260,10 @@ final class WooCommerceOrder implements Order
 
         if ($mode !== '') {
             $order->update_meta_data(self::INVOICE_MODE_META, $mode);
+        }
+
+        if ($customer !== '') {
+            $order->update_meta_data(self::INVOICE_CUSTOMER_META, $customer);
         }
 
         $order->delete_meta_data(self::INVOICE_CODE_META);
@@ -306,8 +335,11 @@ final class WooCommerceOrder implements Order
      */
     public function markPaid(string $transactionId, string $note): void
     {
+        if (! $this->order->payment_complete($transactionId)) {
+            throw new \RuntimeException('WooCommerce could not complete the payment.');
+        }
+
         $this->order->add_order_note($note);
-        $this->order->payment_complete($transactionId);
     }
 
     /**
@@ -315,7 +347,9 @@ final class WooCommerceOrder implements Order
      */
     public function setStatus(string $status, string $note): void
     {
-        $this->order->update_status($status, $note);
+        if (! $this->order->update_status($status, $note)) {
+            throw new \RuntimeException('WooCommerce could not update the order status.');
+        }
     }
 
     /**
@@ -323,7 +357,9 @@ final class WooCommerceOrder implements Order
      */
     public function addNote(string $note): void
     {
-        $this->order->add_order_note($note);
+        if (! $this->order->add_order_note($note)) {
+            throw new \RuntimeException('WooCommerce could not add the order note.');
+        }
     }
 
     /**
@@ -350,7 +386,7 @@ final class WooCommerceOrder implements Order
      *
      * @return list<string>
      */
-    private function handledEvents(): array
+    public function handledEvents(): array
     {
         $events = $this->order->get_meta(self::EVENTS_META);
 

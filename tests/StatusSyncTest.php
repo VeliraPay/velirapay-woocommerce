@@ -59,6 +59,18 @@ final class StatusSyncTest extends TestCase
         $this->assertNull($order->transactionId);
     }
 
+    public function test_a_one_cent_difference_holds_a_large_order_and_the_note_shows_both_exact_totals(): void
+    {
+        $order = new FakeOrder('pending', total: '1234567890123456.01');
+        $invoice = [...self::invoice('paid'), 'amount' => '1234567890123456.00'];
+
+        (new StatusSync)->applyInvoice($order, $invoice);
+
+        $this->assertSame('on-hold', $order->status);
+        $this->assertNull($order->transactionId);
+        $this->assertStringContainsString('1234567890123456.00 EUR and the order now comes to 1234567890123456.01 EUR', $order->notes[0]);
+    }
+
     public function test_a_paid_invoice_matches_a_total_however_it_is_written(): void
     {
         $order = new FakeOrder('pending', total: '49.9');
@@ -617,6 +629,25 @@ final class StatusSyncTest extends TestCase
         $this->assertNull($order->transactionId);
     }
 
+    public function test_payment_updates_cannot_turn_a_custom_approval_status_into_a_payable_order(): void
+    {
+        $detected = new FakeOrder('awaiting-approval');
+        $short = new FakeOrder('awaiting-approval');
+        $sync = new StatusSync;
+        $paid = self::invoice('paid', [['code' => 'k3v9x2m7q8wz', 'status' => 'paid', 'asset' => 'BTC', 'accepted_at' => null]]);
+
+        $sync->applyEvent($detected, 'charge.payment_detected', ['charge' => self::charge('pending'), 'transaction' => self::transfer('t1', false)]);
+        $sync->applyEvent($short, 'charge.underpaid', ['charge' => self::charge('underpaid', ['received_amount' => '0.001'])]);
+        $sync->applyEvent($detected, 'invoice.paid', ['invoice' => $paid]);
+        $sync->applyInvoice($short, $paid);
+
+        foreach ([$detected, $short] as $order) {
+            $this->assertSame('awaiting-approval', $order->status);
+            $this->assertNull($order->transactionId);
+            $this->assertCount(2, $order->notes);
+        }
+    }
+
     public function test_a_paid_invoice_only_notes_an_unpaid_order_in_a_custom_status(): void
     {
         $order = new FakeOrder('awaiting-approval');
@@ -643,6 +674,8 @@ final class StatusSyncTest extends TestCase
         yield 'charge.refunded' => ['charge.refunded', ['charge' => self::charge('paid', ['refunded_amount' => '0.000500000000000000'])], 'A refund was recorded on charge k3v9x2m7q8wz: 0.0005 BTC refunded in total.'];
         yield 'payout.sent' => ['payout.sent', ['charge' => self::charge('paid'), 'payout' => ['sent_amount' => '0.002425', 'payout_txid' => 'cc9a3e0b']], 'Your share of charge k3v9x2m7q8wz is on its way: 0.002425 BTC in transaction cc9a3e0b.'];
         yield 'payout.confirmed' => ['payout.confirmed', ['charge' => self::charge('paid'), 'payout' => ['sent_amount' => '0.002425', 'payout_txid' => 'cc9a3e0b']], 'Your share of charge k3v9x2m7q8wz has reached your wallet: 0.002425 BTC.'];
+        yield 'payout.sent without a reported amount' => ['payout.sent', ['charge' => self::charge('paid'), 'payout' => ['sent_amount' => null, 'net_amount' => '0.0025', 'payout_txid' => 'cc9a3e0b']], 'Your share of charge k3v9x2m7q8wz is on its way in transaction cc9a3e0b.'];
+        yield 'payout.confirmed without a reported amount' => ['payout.confirmed', ['charge' => self::charge('paid'), 'payout' => ['sent_amount' => null, 'net_amount' => '0.0025', 'payout_txid' => 'cc9a3e0b']], 'Your share of charge k3v9x2m7q8wz has reached your wallet.'];
         yield 'invoice.created' => ['invoice.created', ['invoice' => self::invoice('open')], 'VeliraPay event invoice.created received.'];
         yield 'invoice.sent' => ['invoice.sent', ['invoice' => self::invoice('open')], 'VeliraPay event invoice.sent received.'];
         yield 'invoice.viewed' => ['invoice.viewed', ['invoice' => self::invoice('open')], 'The customer opened the VeliraPay invoice.'];
@@ -661,6 +694,45 @@ final class StatusSyncTest extends TestCase
 
         $this->assertSame('pending', $order->status);
         $this->assertSame([$note], $order->notes);
+    }
+
+    public function test_partial_refunds_delivered_out_of_order_never_lower_the_total_for_a_charge(): void
+    {
+        $order = new FakeOrder('processing');
+        $sync = new StatusSync;
+
+        foreach (['0.123456789012345677', '0.123456789012345679', '0.123456789012345678', '9.5', '9.500', '10', '9.75'] as $total) {
+            $sync->applyEvent($order, 'charge.refunded', ['charge' => self::charge('paid', ['asset' => 'ETH', 'refunded_amount' => $total])]);
+        }
+
+        $sync->applyEvent($order, 'charge.refunded', ['charge' => self::charge('paid', ['code' => 'second', 'refunded_amount' => '0.00001'])]);
+
+        $this->assertSame('processing', $order->status);
+        $this->assertSame([
+            'A refund was recorded on charge k3v9x2m7q8wz: 0.123456789012345677 ETH refunded in total.',
+            'A refund was recorded on charge k3v9x2m7q8wz: 0.123456789012345679 ETH refunded in total.',
+            'A refund was recorded on charge k3v9x2m7q8wz: 9.5 ETH refunded in total.',
+            'A refund was recorded on charge k3v9x2m7q8wz: 10 ETH refunded in total.',
+            'A refund was recorded on charge second: 0.00001 BTC refunded in total.',
+        ], $order->notes);
+    }
+
+    public function test_a_delayed_payout_broadcast_does_not_report_a_confirmed_transfer_as_in_flight(): void
+    {
+        $order = new FakeOrder('completed');
+        $sync = new StatusSync;
+        $data = ['charge' => self::charge('paid'), 'payout' => ['sent_amount' => '0.002425', 'payout_txid' => 'cc9a3e0b']];
+
+        $sync->applyEvent($order, 'payout.confirmed', $data);
+        $sync->applyEvent($order, 'payout.sent', $data);
+        $data['payout']['payout_txid'] = 'another';
+        $sync->applyEvent($order, 'payout.sent', $data);
+
+        $this->assertSame('completed', $order->status);
+        $this->assertSame([
+            'Your share of charge k3v9x2m7q8wz has reached your wallet: 0.002425 BTC.',
+            'Your share of charge k3v9x2m7q8wz is on its way: 0.002425 BTC in transaction another.',
+        ], $order->notes);
     }
 
     public function test_polling_a_paid_invoice_completes_payment(): void
@@ -682,6 +754,21 @@ final class StatusSyncTest extends TestCase
         $this->assertSame('cancelled', $order->status);
     }
 
+    public function test_a_stale_void_poll_does_not_cancel_an_order_held_for_an_accepted_payment(): void
+    {
+        $order = new FakeOrder('pending');
+        $sync = new StatusSync;
+        $void = self::invoice('void', [['id' => 'k3v9x2m7q8wz', 'status' => 'expired', 'asset' => 'BTC', 'accepted_at' => null]]);
+        $void['id'] = $void['code'];
+        unset($void['code']);
+
+        $sync->applyEvent($order, 'invoice.paid', ['invoice' => self::invoice('paid', [['code' => 'k3v9x2m7q8wz', 'status' => 'paid', 'asset' => 'BTC', 'accepted_at' => '2026-11-24T10:00:00.000000Z']])]);
+        $sync->applyInvoice($order, $void);
+
+        $this->assertSame('on-hold', $order->status);
+        $this->assertCount(1, $order->notes);
+    }
+
     public function test_polling_an_open_invoice_with_an_underpaid_charge_holds_the_order_once(): void
     {
         $order = new FakeOrder('pending');
@@ -692,6 +779,22 @@ final class StatusSyncTest extends TestCase
 
         $this->assertSame('on-hold', $order->status);
         $this->assertSame(['Charge z8x6c4v2b0nm is underpaid. Check it in the VeliraPay dashboard.'], $order->notes);
+    }
+
+    public function test_a_polled_short_payment_keeps_the_order_held_when_another_charge_closes_empty(): void
+    {
+        $order = new FakeOrder('pending');
+        $sync = new StatusSync;
+        $invoice = self::invoice('open', [['id' => 'z8x6c4v2b0nm', 'status' => 'underpaid', 'asset' => 'USDC']]);
+
+        $sync->applyEvent($order, 'charge.payment_detected', ['charge' => self::charge('pending'), 'transaction' => self::transfer('t1', false)]);
+        $sync->applyInvoice($order, $invoice);
+        $sync->applyInvoice($order, $invoice);
+        $sync->applyEvent($order, 'charge.expired', ['charge' => self::charge('expired', ['transactions' => []])]);
+
+        $this->assertSame('on-hold', $order->status);
+        $this->assertCount(3, $order->notes);
+        $this->assertSame('Charge z8x6c4v2b0nm is underpaid. Check it in the VeliraPay dashboard.', $order->notes[1]);
     }
 
     public function test_polling_an_open_invoice_without_a_payment_changes_nothing(): void
@@ -771,5 +874,28 @@ final class StatusSyncTest extends TestCase
             'network_surcharge' => '2.500000000000000000',
             'switched_from' => ['asset' => 'TRX', 'asset_amount' => '166.333334000000000000', 'exchange_rate' => '0.300000000000000000', 'switched_at' => '2026-11-14T12:05:49.000000Z'],
         ], $attributes));
+    }
+
+    public function test_an_empty_closure_keeps_the_other_charge_on_hold(): void
+    {
+        $order = new FakeOrder('pending');
+        $sync = new StatusSync;
+
+        foreach (['first', 'second'] as $code) {
+            $sync->applyEvent($order, 'charge.payment_detected', ['charge' => self::charge('pending', ['code' => $code]), 'transaction' => self::transfer($code, false)]);
+        }
+
+        $sync->applyEvent($order, 'charge.expired', ['charge' => self::charge('expired', ['code' => 'first', 'transactions' => []])]);
+        $this->assertSame('on-hold', $order->status);
+        $sync->applyEvent($order, 'charge.expired', ['charge' => self::charge('expired', ['code' => 'second', 'transactions' => []])]);
+        $this->assertSame('pending', $order->status);
+    }
+
+    public function test_replaced_invoice_notes_show_only_the_received_amount(): void
+    {
+        $order = new FakeOrder('pending');
+        (new StatusSync)->applySupersededEvent($order, 'charge.underpaid', ['charge' => self::charge('underpaid', ['received_amount' => '0.001'])]);
+
+        $this->assertStringContainsString('0.001 BTC', $order->notes[0]);
     }
 }
