@@ -49,6 +49,28 @@ final class WooCommerceOrderTest extends TestCase
     }
 
     /**
+     * WooCommerce keeps the date and transaction of an earlier payment when an order goes back to waiting for one.
+     */
+    public function test_a_charge_completes_an_order_opened_again_after_a_payment_by_card(): void
+    {
+        $invoice = ['code' => 'w7c2h5j9d3kx', 'number' => 'INV-0042', 'status' => 'paid', 'amount' => '49.90', 'currency' => 'EUR', 'charges' => [['id' => 'z8x6c4v2b0nm', 'status' => 'paid', 'asset' => 'USDC']]];
+
+        foreach (['pending', 'failed'] as $status) {
+            $order = new WC_Order(1042);
+            $order->payment_complete('ch_card');
+            $order->set_status($status);
+            $GLOBALS['velirapay_test_orders'] = [1042 => $order];
+
+            (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $invoice);
+
+            $this->assertSame('processing', $order->get_status(), $status);
+            $this->assertSame('z8x6c4v2b0nm', $order->get_transaction_id());
+        }
+
+        unset($GLOBALS['velirapay_test_orders']);
+    }
+
+    /**
      * WooCommerce's payment_complete() answers true though the store refused the save, so the order is read again.
      */
     public function test_a_payment_the_store_did_not_save_is_not_taken_for_one(): void
