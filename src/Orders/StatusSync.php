@@ -350,8 +350,10 @@ final class StatusSync
     {
         $charge = $this->payingCharge($order, $invoice);
 
-        // An order put back to waiting for payment keeps the date of an earlier one, which this payment is not while it was made with another transaction.
-        $waitsAgain = in_array($order->status(), ['pending', 'failed'], true) && $charge !== '' && $order->transactionId() !== $charge;
+        // An order put back to waiting for payment keeps the date of an earlier one, which this payment is not while it was made with another
+        // transaction and never completed the order before.
+        $waitsAgain = in_array($order->status(), ['pending', 'failed'], true) && $charge !== '' && $order->transactionId() !== $charge
+            && ! $order->hasHandledEvent('paid:'.$charge);
 
         if ($order->isPaid() && ! $waitsAgain) {
             return;
@@ -447,6 +449,11 @@ final class StatusSync
             $number,
             $charge,
         ));
+
+        // Another payment method can overwrite the transaction, so the charge is remembered apart and never completes the order a second time.
+        if ($charge !== '') {
+            $order->rememberEvent('paid:'.$charge);
+        }
     }
 
     /**
@@ -573,17 +580,12 @@ final class StatusSync
             }
         }
 
-        $applied = $order->hasHandledEvent('void:'.$code);
-
-        if ($applied && ! $order->isPaid() && $order->status() !== 'cancelled') {
+        if ($order->hasHandledEvent('void:'.$code)) {
             return;
         }
 
         $this->cancel($order, __('The VeliraPay invoice was voided and can no longer be paid.', 'velirapay-for-woocommerce'));
-
-        if (! $applied) {
-            $order->rememberEvent('void:'.$code);
-        }
+        $order->rememberEvent('void:'.$code);
     }
 
     /**

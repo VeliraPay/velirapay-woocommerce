@@ -6,7 +6,7 @@ All notable changes to this plugin are documented here. It follows [Semantic Ver
 
 - An order cancelled and then opened again by the merchant is no longer cancelled a second time by the next check or a late `invoice.voided`: a void is applied to its order once.
 - What a check reads is applied to the order as it is once VeliraPay has answered. The webhook of the same payment could complete the order meanwhile, which then ran the completion, its emails included, twice, and an order whose invoice checkout had just replaced could be cancelled for the old one.
-- A payment completes an order that waits for payment again after an earlier one, whose payment date WooCommerce keeps, rather than being dropped without a word, unless it is that same payment the merchant moved it back from.
+- A payment completes an order that waits for payment again after an earlier one, whose payment date WooCommerce keeps, rather than being dropped without a word, unless it is a payment that already completed the order once.
 - Orders another payment method failed on are checked like pending ones, on the order-received page and every hour, so a missed webhook no longer leaves one paid with VeliraPay as failed.
 - An order whose completion WooCommerce could not save is recognised by reading it again, since WooCommerce says it was completed all the same, and its webhook answers 503 so VeliraPay sends it again.
 

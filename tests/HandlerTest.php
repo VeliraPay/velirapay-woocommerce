@@ -36,7 +36,7 @@ final class HandlerTest extends TestCase
         $this->assertSame('Handled invoice.paid for invoice w7c2h5j9d3kx.', $response['body']);
         $this->assertSame('processing', $order->status);
         $this->assertSame('z8x6c4v2b0nm', $order->transactionId);
-        $this->assertSame(['9b1f7a3e-2c4d-4e8f-a6b0-1d2c3e4f5a6b'], $order->events);
+        $this->assertSame(['paid:z8x6c4v2b0nm', '9b1f7a3e-2c4d-4e8f-a6b0-1d2c3e4f5a6b'], $order->events);
     }
 
     public function test_a_charge_event_finds_the_order_through_its_invoice(): void
@@ -379,7 +379,7 @@ final class HandlerTest extends TestCase
         $this->assertSame(200, $response['status']);
         $this->assertSame('processing', $order->status);
         $this->assertSame(['VeliraPay invoice INV-0042 paid (charge z8x6c4v2b0nm).'], $order->notes);
-        $this->assertSame(['9b1f7a3e'], $order->events);
+        $this->assertSame(['paid:z8x6c4v2b0nm', '9b1f7a3e'], $order->events);
     }
 
     public function test_a_signed_payload_that_is_not_a_delivery_is_refused(): void

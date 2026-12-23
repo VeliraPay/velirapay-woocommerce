@@ -775,6 +775,41 @@ final class StatusSyncTest extends TestCase
     }
 
     /**
+     * An order paid with VeliraPay, then by card and opened again waits for a new payment, which its old charge is not though the card
+     * payment took its place as the order's transaction.
+     */
+    public function test_a_charge_never_completes_the_same_order_twice(): void
+    {
+        $order = new FakeOrder('pending');
+        $paid = self::invoice('paid', [['id' => 'z8x6c4v2b0nm', 'status' => 'paid', 'asset' => 'USDC']]);
+        (new StatusSync)->applyInvoice($order, $paid);
+        $this->assertSame('processing', $order->status);
+
+        $order->status = 'pending';
+        $order->transactionId = 'ch_card';
+        (new StatusSync)->applyInvoice($order, $paid);
+
+        $this->assertSame('pending', $order->status);
+        $this->assertSame('ch_card', $order->transactionId);
+    }
+
+    /**
+     * Its old payment date must not have the void noted again by every check while it waits.
+     */
+    public function test_a_void_is_noted_once_on_an_order_waiting_again_after_an_earlier_payment(): void
+    {
+        $order = new FakeOrder('pending');
+        $order->hasPaymentDate = true;
+
+        foreach (range(1, 3) as $poll) {
+            (new StatusSync)->applyInvoice($order, self::invoice('void'));
+        }
+
+        $this->assertCount(1, $order->notes);
+        $this->assertSame('pending', $order->status);
+    }
+
+    /**
      * WooCommerce keeps an old payment date when an order goes back to waiting for payment and lets the customer pay it
      * again, unless it is this very payment the merchant moved it back from.
      */
