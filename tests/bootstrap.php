@@ -317,6 +317,8 @@ if (! class_exists('WC_Order')) {
             return $this->id;
         }
 
+        public function read_meta_data(bool $force = false): void {}
+
         public function get_status(): string
         {
             return $this->status;
@@ -400,6 +402,8 @@ function wc_get_order(int $id): WC_Order|false
 {
     return $GLOBALS['velirapay_test_orders'][$id] ?? false;
 }
+
+function clean_post_cache(int $id): void {}
 
 function wc_get_order_notes(array $args): array
 {

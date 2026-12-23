@@ -348,11 +348,15 @@ final class StatusSync
      */
     private function markPaid(Order $order, array $invoice): void
     {
-        if ($order->isPaid()) {
+        $charge = $this->payingCharge($order, $invoice);
+
+        // An order put back to waiting for payment keeps the date of an earlier one, which this payment is not while it was made with another transaction.
+        $waitsAgain = in_array($order->status(), ['pending', 'failed'], true) && $charge !== '' && $order->transactionId() !== $charge;
+
+        if ($order->isPaid() && ! $waitsAgain) {
             return;
         }
 
-        $charge = $this->payingCharge($order, $invoice);
         $number = self::text($invoice['number'] ?? null);
         $saidAccepted = self::acceptedOn($invoice, $charge);
 
@@ -551,7 +555,7 @@ final class StatusSync
     /**
      * Cancel the order of a voided invoice, unless the void is old news: delivered after the invoice was paid, whose
      * order was then held for the merchant, because they accepted the payment or the order's total had changed, or
-     * left as it was.
+     * left as it was; or already applied to an order the merchant has since opened again.
      *
      * @param  array<array-key, mixed>  $invoice
      */
@@ -569,7 +573,17 @@ final class StatusSync
             }
         }
 
+        $applied = $order->hasHandledEvent('void:'.$code);
+
+        if ($applied && ! $order->isPaid() && $order->status() !== 'cancelled') {
+            return;
+        }
+
         $this->cancel($order, __('The VeliraPay invoice was voided and can no longer be paid.', 'velirapay-for-woocommerce'));
+
+        if (! $applied) {
+            $order->rememberEvent('void:'.$code);
+        }
     }
 
     /**

@@ -93,6 +93,14 @@ final class FakeOrder implements Order
     /**
      * {@inheritDoc}
      */
+    public function transactionId(): string
+    {
+        return (string) $this->transactionId;
+    }
+
+    /**
+     * {@inheritDoc}
+     */
     public function isPaid(): bool
     {
         return in_array($this->status, ['processing', 'completed', 'refunded'], true) || $this->hasPaymentDate;

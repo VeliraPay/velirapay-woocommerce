@@ -130,9 +130,9 @@ Deliveries answered with 4xx are logged under **WooCommerce → Status → Logs*
 
 A webhook can be missed: the site was down, the endpoint was mistyped, or the secret was rotated. The plugin therefore also reads the invoice with `GET /v1/invoices/{id}` and applies the mapping above:
 
-- when the customer lands on the order-received page of a pending or on-hold order,
+- when the customer lands on the order-received page of a pending, on-hold or failed order,
 - when you choose **Check VeliraPay status** under Order actions on the order's edit screen, which also notes the invoice's current state,
-- every hour, through WP-Cron, for orders paid with VeliraPay that are younger than three days and still pending or on hold. Three days is how long VeliraPay keeps retrying a delivery.
+- every hour, through WP-Cron, for orders paid with VeliraPay that are younger than three days and still pending, on hold or failed. Three days is how long VeliraPay keeps retrying a delivery.
 
 Hourly polling snapshots the eligible order IDs and checks up to 50 at a time, with remaining batches scheduled at least a minute apart. Orders already paid or removed before their batch runs are skipped. This keeps older pending orders in the polling queue while leaving room under the API's per-key rate limit; WP-Cron needs traffic or a server cron job to run the batches.
 

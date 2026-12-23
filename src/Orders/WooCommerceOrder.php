@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace VeliraPay\WooCommerce\Orders;
 
+use Automattic\WooCommerce\Caches\OrderCache;
 use VeliraPay\WooCommerce\Gateway;
 use WC_Meta_Data;
 use WC_Order;
@@ -283,6 +284,30 @@ final class WooCommerceOrder implements Order
     }
 
     /**
+     * Read an order again as the store has it now, past what this request keeps of it, since another request may have
+     * changed it meanwhile, or get it as it is when it can no longer be read.
+     */
+    public static function current(WC_Order $order): WC_Order
+    {
+        // Orders kept as posts are cached as those, and orders in tables of their own by WooCommerce.
+        clean_post_cache($order->get_id());
+
+        if (class_exists(OrderCache::class)) {
+            wc_get_container()->get(OrderCache::class)->remove($order->get_id());
+        }
+
+        $current = wc_get_order($order->get_id());
+
+        if (! $current instanceof WC_Order) {
+            return $order;
+        }
+
+        $current->read_meta_data(true);
+
+        return $current;
+    }
+
+    /**
      * {@inheritDoc}
      */
     public function status(): string
@@ -317,6 +342,14 @@ final class WooCommerceOrder implements Order
     /**
      * {@inheritDoc}
      */
+    public function transactionId(): string
+    {
+        return (string) $this->order->get_transaction_id();
+    }
+
+    /**
+     * {@inheritDoc}
+     */
     public function total(): string
     {
         return (string) $this->order->get_total();
@@ -335,7 +368,9 @@ final class WooCommerceOrder implements Order
      */
     public function markPaid(string $transactionId, string $note): void
     {
-        if (! $this->order->payment_complete($transactionId)) {
+        // WooCommerce answers true though the store refused the save, which only reading the order again shows.
+        if (! $this->order->payment_complete($transactionId)
+            || ($this->order->get_date_paid() !== null && self::current($this->order)->get_date_paid() === null)) {
             throw new \RuntimeException('WooCommerce could not complete the payment.');
         }
 

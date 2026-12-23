@@ -55,6 +55,81 @@ final class PluginTest extends TestCase
         $this->assertSame([], $this->requests);
     }
 
+    /**
+     * The webhook of the same payment can complete the order while a poll waits for VeliraPay's answer, and completing it
+     * twice would send its emails, and run whatever ships it, twice.
+     */
+    public function test_a_poll_acts_on_the_order_as_it_is_once_velirapay_answered(): void
+    {
+        $paid = '{"data":{"id":"invoice1042","status":"paid","amount":"49.90","currency":"EUR","charges":[{"id":"charge1042","status":"paid","accepted_at":null}]}}';
+        $void = '{"data":{"id":"invoice1042","status":"void","charges":[]}}';
+
+        foreach (['the webhook completed it' => $paid, 'checkout replaced its invoice' => $void] as $case => $answer) {
+            $polled = $this->pendingOrder();
+            $current = $this->pendingOrder();
+            $answer === $paid ? $current->set_status('completed') : WooCommerceOrder::rememberInvoice($current, ['id' => 'newinvoice'], 'live');
+            $GLOBALS['velirapay_test_orders'] = [1042 => $polled];
+            $GLOBALS['velirapay_test_http'] = static function () use ($current, $answer): array {
+                $GLOBALS['velirapay_test_orders'] = [1042 => $current];
+
+                return ['status' => 200, 'body' => $answer];
+            };
+
+            Plugin::checkStatus($polled);
+
+            $this->assertSame('pending', $polled->get_status(), $case);
+            $this->assertSame($answer === $paid ? 'completed' : 'pending', $current->get_status(), $case);
+        }
+    }
+
+    /**
+     * An order opened again after it was cancelled keeps its voided invoice until the customer pays it again.
+     */
+    public function test_an_order_opened_again_after_its_invoice_was_voided_is_not_cancelled_by_the_next_poll(): void
+    {
+        $order = $this->pendingOrder();
+        $order->set_status('cancelled');
+        $this->route(['POST invoices/invoice1042/void' => [200, '{"data":{"id":"invoice1042","status":"void","charges":[]}}'], 'GET invoices/invoice1042' => [200, '{"data":{"id":"invoice1042","status":"void","charges":[]}}']]);
+        Plugin::voidInvoiceOfCancelledOrder(1042, $order);
+        $order->set_status('pending');
+
+        Plugin::syncPendingOrders();
+
+        $this->assertContains('GET invoices/invoice1042', $this->sent);
+        $this->assertSame('pending', $order->get_status());
+    }
+
+    /**
+     * Its invoice may have been voided in the dashboard first, which VeliraPay answers a void with 409.
+     */
+    public function test_an_order_opened_again_whose_invoice_was_already_void_is_not_cancelled_by_the_next_poll(): void
+    {
+        $order = $this->pendingOrder();
+        $order->set_status('cancelled');
+        $this->route(['POST invoices/invoice1042/void' => [409, '{"message":"Only open invoices can be voided."}'], 'GET invoices/invoice1042' => [200, '{"data":{"id":"invoice1042","status":"void","charges":[]}}']]);
+        Plugin::voidInvoiceOfCancelledOrder(1042, $order);
+        $order->set_status('pending');
+
+        Plugin::syncPendingOrders();
+
+        $this->assertSame('pending', $order->get_status());
+    }
+
+    /**
+     * An order another payment method failed on is still failed while VeliraPay is paid, and its webhook can be missed as any other.
+     */
+    public function test_a_failed_order_paid_with_velirapay_is_completed_by_the_next_poll(): void
+    {
+        $order = $this->pendingOrder();
+        $order->set_status('failed');
+        $this->answer(200, '{"data":{"id":"invoice1042","status":"paid","amount":"49.90","currency":"EUR","charges":[{"id":"charge1042","status":"paid","accepted_at":null}]}}');
+
+        Plugin::syncPendingOrders();
+
+        $this->assertSame('processing', $order->get_status());
+        $this->assertSame('charge1042', $order->get_transaction_id());
+    }
+
     public function test_polling_continues_past_fifty_orders_without_skipping_failed_or_changed_orders(): void
     {
         $orders = [];

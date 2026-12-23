@@ -754,6 +754,47 @@ final class StatusSyncTest extends TestCase
         $this->assertSame('cancelled', $order->status);
     }
 
+    /**
+     * An order the merchant opened again after its invoice was voided waits for a new one, which the old void says nothing about.
+     */
+    public function test_a_void_already_applied_does_not_cancel_an_order_opened_again(): void
+    {
+        $order = new FakeOrder('pending');
+        $sync = new StatusSync;
+        $sync->applyInvoice($order, self::invoice('void'));
+        $order->status = 'pending';
+
+        $sync->applyInvoice($order, self::invoice('void'));
+        $sync->applyEvent($order, 'invoice.voided', ['invoice' => self::invoice('void')]);
+
+        $this->assertSame('pending', $order->status);
+
+        $sync->applyInvoice($order, [...self::invoice('void'), 'code' => 'anotherinvoice']);
+
+        $this->assertSame('cancelled', $order->status);
+    }
+
+    /**
+     * WooCommerce keeps an old payment date when an order goes back to waiting for payment and lets the customer pay it
+     * again, unless it is this very payment the merchant moved it back from.
+     */
+    public function test_a_payment_completes_an_order_waiting_again_after_an_earlier_payment(): void
+    {
+        $paid = self::invoice('paid', [['id' => 'z8x6c4v2b0nm', 'status' => 'paid', 'asset' => 'USDC']]);
+
+        foreach (['pending', 'failed'] as $status) {
+            foreach (['ch_card' => 'processing', '' => 'processing', 'z8x6c4v2b0nm' => $status] as $transaction => $expected) {
+                $order = new FakeOrder($status);
+                $order->hasPaymentDate = true;
+                $order->transactionId = (string) $transaction;
+
+                (new StatusSync)->applyInvoice($order, $paid);
+
+                $this->assertSame($expected, $order->status, "{$status} after {$transaction}");
+            }
+        }
+    }
+
     public function test_a_stale_void_poll_does_not_cancel_an_order_held_for_an_accepted_payment(): void
     {
         $order = new FakeOrder('pending');

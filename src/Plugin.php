@@ -82,6 +82,11 @@ final class Plugin
     private const SYNC_DAYS = 3;
 
     /**
+     * The statuses of an order that waits for its payment. One another payment method failed on can still be paid with VeliraPay.
+     */
+    private const WAITING_STATUSES = ['pending', 'on-hold', 'failed'];
+
+    /**
      * How many minutes past WooCommerce's hold stock window an order is kept while VeliraPay cannot be asked about it:
      * the 30-minute rate lock a customer may have started at the last moment, and an hour for the payment to confirm.
      */
@@ -326,7 +331,7 @@ final class Plugin
     {
         $order = $order instanceof WC_Order ? $order : (is_numeric($orderId) ? wc_get_order((int) $orderId) : false);
 
-        if (! $order instanceof WC_Order || $order->get_payment_method() !== Gateway::ID || ! $order->has_status(['pending', 'on-hold', 'failed'])) {
+        if (! $order instanceof WC_Order || $order->get_payment_method() !== Gateway::ID || ! $order->has_status(self::WAITING_STATUSES)) {
             return;
         }
 
@@ -505,7 +510,7 @@ final class Plugin
         }
 
         if ($status === 'paid' || $paying) {
-            (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $invoice);
+            self::applyInvoice($order, $code, $invoice);
 
             return false;
         }
@@ -608,7 +613,7 @@ final class Plugin
                 'orderby' => 'ID',
                 'order' => 'ASC',
                 'payment_method' => Gateway::ID,
-                'status' => ['pending', 'on-hold'],
+                'status' => self::WAITING_STATUSES,
                 'date_created' => '>'.(time() - self::SYNC_DAYS * DAY_IN_SECONDS),
             ]);
 
@@ -863,10 +868,25 @@ final class Plugin
         }
 
         if (self::settles(WooCommerceOrder::invoiceModeOf($order))) {
-            (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $invoice);
+            self::applyInvoice($order, $code, $invoice);
         }
 
         return $invoice;
+    }
+
+    /**
+     * Apply what VeliraPay answered about an order's invoice to the order as it is now: a webhook may have completed it, or
+     * checkout replaced its invoice, while VeliraPay was asked, and what was read before then no longer says so.
+     *
+     * @param  array<string, mixed>  $invoice
+     */
+    public static function applyInvoice(WC_Order $order, string $code, array $invoice): void
+    {
+        $current = WooCommerceOrder::current($order);
+
+        if ($current->get_payment_method() === Gateway::ID && WooCommerceOrder::invoiceCodeOf($current) === $code) {
+            (new StatusSync)->applyInvoice(new WooCommerceOrder($current), $invoice);
+        }
     }
 
     /**
@@ -881,7 +901,7 @@ final class Plugin
         $attempt = WooCommerceOrder::invoiceAttemptOf($order);
         $client = $attempt === null ? null : self::gateway()->clientOf($attempt['mode']);
 
-        if ($attempt === null || $client === null || ! $order->has_status(['pending', 'on-hold']) || Gateway::unansweredLookupDue($attempt) > time()) {
+        if ($attempt === null || $client === null || ! $order->has_status(self::WAITING_STATUSES) || Gateway::unansweredLookupDue($attempt) > time()) {
             return;
         }
 
@@ -896,7 +916,7 @@ final class Plugin
         foreach ($invoices as $invoice) {
             if ($invoice['status'] === 'paid') {
                 if ($invoice['id'] === WooCommerceOrder::invoiceCodeOf($order) && self::settles($attempt['mode'])) {
-                    (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $invoice);
+                    self::applyInvoice($order, $invoice['id'], $invoice);
                 }
 
                 continue;
@@ -915,7 +935,7 @@ final class Plugin
             WooCommerceOrder::restoreInvoice($order, $invoice['id'], is_scalar($invoice['hosted_url'] ?? null) ? (string) $invoice['hosted_url'] : '');
 
             if (self::settles($attempt['mode'])) {
-                (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $current);
+                self::applyInvoice($order, $invoice['id'], $current);
             }
         }
     }
@@ -946,7 +966,7 @@ final class Plugin
      */
     private static function isWaitingToSettle(WC_Order $order): bool
     {
-        return $order->has_status(['pending', 'on-hold'])
+        return $order->has_status(self::WAITING_STATUSES)
             && WooCommerceOrder::invoiceCodeOf($order) !== ''
             && self::settles(WooCommerceOrder::invoiceModeOf($order));
     }
@@ -1009,6 +1029,7 @@ final class Plugin
 
         try {
             $client->voidInvoice($code);
+            self::rememberVoided($order, $code);
             self::noteVoid($order, $code, __('The VeliraPay invoice was voided; it can no longer be paid.', 'velirapay-for-woocommerce'));
 
             return;
@@ -1096,6 +1117,10 @@ final class Plugin
             return;
         }
 
+        if ($status === 'void') {
+            self::rememberVoided($order, $code);
+        }
+
         if ($status !== 'open') {
             return;
         }
@@ -1125,6 +1150,16 @@ final class Plugin
         }
 
         wc_get_logger()->warning(sprintf('Invoice %s of a deleted order: %s', $code, $note), ['source' => self::LOG_SOURCE]);
+    }
+
+    /**
+     * Remember the invoice's void as applied to its order, so reading it as void never cancels the order once the merchant opens it again.
+     */
+    private static function rememberVoided(?WC_Order $order, string $code): void
+    {
+        if ($order instanceof WC_Order) {
+            (new WooCommerceOrder($order))->rememberEvent('void:'.$code);
+        }
     }
 
     /**

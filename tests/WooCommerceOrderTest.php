@@ -48,6 +48,25 @@ final class WooCommerceOrderTest extends TestCase
         $this->assertCount(1, wc_get_order_notes(['order_id' => 1042]));
     }
 
+    /**
+     * WooCommerce's payment_complete() answers true though the store refused the save, so the order is read again.
+     */
+    public function test_a_payment_the_store_did_not_save_is_not_taken_for_one(): void
+    {
+        $order = new WC_Order(1042);
+        $GLOBALS['velirapay_test_orders'] = [1042 => new WC_Order(1042)];
+
+        try {
+            (new WooCommerceOrder($order))->markPaid('z8x6c4v2b0nm', 'Paid.');
+            $this->fail('A payment that was not saved was taken for one.');
+        } catch (\RuntimeException) {
+            $GLOBALS['velirapay_test_orders'] = [1042 => $order];
+            $this->assertSame([], wc_get_order_notes(['order_id' => 1042]));
+        } finally {
+            unset($GLOBALS['velirapay_test_orders']);
+        }
+    }
+
     public function test_a_kept_request_for_an_invoice_reads_back_byte_for_byte(): void
     {
         $order = new WC_Order(1042);

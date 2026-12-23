@@ -22,6 +22,11 @@ interface Order
     public function isPaid(): bool;
 
     /**
+     * Get the transaction the order was last paid with, a charge's code or another gateway's own, or an empty string.
+     */
+    public function transactionId(): string;
+
+    /**
      * Determine if the order is still to be paid through this gateway, rather than another payment method chosen since.
      */
     public function paysThroughGateway(): bool;

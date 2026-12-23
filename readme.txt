@@ -21,7 +21,7 @@ When a customer picks it, the order becomes a VeliraPay invoice for the order to
 * Every coin VeliraPay takes, chosen by the customer at the moment of payment.
 * Orders priced in USD, EUR, GBP, CAD, AUD, CHF or TRY, the store's own currency.
 * Webhooks checked against the endpoint's signing secret, each event applied once, with the store's test and live modes kept apart.
-* A fallback that checks the invoice on the order-received page, from an order action, and every hour for pending and on-hold orders younger than three days.
+* A fallback that checks the invoice on the order-received page, from an order action, and every hour for pending, on-hold and failed orders younger than three days.
 * Order notes for everything VeliraPay reports: payments seen on chain, underpayments, expired quotes, late payments and refunds.
 * High-Performance Order Storage and block checkout support.
 

@@ -8,7 +8,6 @@ use InvalidArgumentException;
 use VeliraPay\WooCommerce\Api\ApiException;
 use VeliraPay\WooCommerce\Api\Client;
 use VeliraPay\WooCommerce\Api\Payload;
-use VeliraPay\WooCommerce\Orders\StatusSync;
 use VeliraPay\WooCommerce\Orders\WooCommerceOrder;
 use VeliraPay\WooCommerce\Webhooks\Signature;
 use WC_Admin_Settings;
@@ -581,7 +580,7 @@ final class Gateway extends WC_Payment_Gateway
         $status = $existing['status'] ?? null;
 
         if ($existing !== null && $status === 'paid') {
-            (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $existing);
+            Plugin::applyInvoice($order, $code, $existing);
 
             return $existing;
         }
@@ -600,7 +599,7 @@ final class Gateway extends WC_Payment_Gateway
 
         // One made before who it was made out to was kept is reused while its amount matches, as it always was.
         if ($existing !== null && $status === 'open' && $sameAmount && in_array(WooCommerceOrder::invoiceCustomerOf($order), ['', $customer], true)) {
-            (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $existing);
+            Plugin::applyInvoice($order, $code, $existing);
 
             return $existing;
         }
@@ -1198,7 +1197,7 @@ final class Gateway extends WC_Payment_Gateway
             return null;
         }
 
-        (new StatusSync)->applyInvoice(new WooCommerceOrder($order), $current);
+        Plugin::applyInvoice($order, $code, $current);
 
         if ($current['status'] === 'paid') {
             return $current;
