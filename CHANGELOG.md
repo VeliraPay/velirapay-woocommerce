@@ -2,7 +2,7 @@
 
 All notable changes to this plugin are documented here. It follows [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 0.4.15 - 2026-12-23
 
 - An order cancelled and then opened again by the merchant is no longer cancelled a second time by the next check or a late `invoice.voided`: a void is applied to its order once.
 - What a check reads is applied to the order as it is once VeliraPay has answered. The webhook of the same payment could complete the order meanwhile, which then ran the completion, its emails included, twice, and an order whose invoice checkout had just replaced could be cancelled for the old one.

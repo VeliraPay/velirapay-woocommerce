@@ -6,7 +6,7 @@ Tested up to: 7.2
 Requires PHP: 8.1
 WC requires at least: 8.3
 WC tested up to: 11.3
-Stable tag: 0.4.14
+Stable tag: 0.4.15
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -108,6 +108,13 @@ From WordPress.org: WordPress offers each new version on its Plugins and Updates
 By hand. Send the coins back from your wallet and record the refund in the VeliraPay dashboard; the plugin adds a note to the order.
 
 == Changelog ==
+
+= 0.4.15 =
+* An order cancelled and then opened again by the merchant is no longer cancelled a second time for the same voided invoice.
+* A status check and a webhook of the same payment can no longer complete an order twice, its emails included.
+* A payment completes an order that waits for payment again after an earlier one.
+* Orders another payment method failed on are checked like pending ones, so a missed webhook no longer leaves one paid with VeliraPay as failed.
+* An order whose completion WooCommerce could not save is noticed, and VeliraPay sends its webhook again.
 
 = 0.4.14 =
 * An invoice VeliraPay answers with is checked before the order acts on it, so an incomplete answer never marks an order paid or cancelled.
