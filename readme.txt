@@ -6,7 +6,7 @@ Tested up to: 7.2
 Requires PHP: 8.1
 WC requires at least: 8.3
 WC tested up to: 11.3
-Stable tag: 0.4.15
+Stable tag: 0.4.16
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -112,6 +112,13 @@ They stay. Deleting the plugin keeps its settings, the API keys and webhook secr
 By hand. Send the coins back from your wallet and record the refund in the VeliraPay dashboard; the plugin adds a note to the order.
 
 == Changelog ==
+
+= 0.4.16 =
+* Cancelling, trashing or deleting an unpaid order voids its VeliraPay invoice also when the order was last tried with another payment method, and so does paying the order another way.
+* An order opened again after its VeliraPay invoice was paid can be paid with VeliraPay again, and goes on hold while that payment is on its way.
+* On the block checkout, VeliraPay appears once the cart reaches the smallest total payable, without reloading the page.
+* Only the billing details VeliraPay refuses are left out of the invoice, and a state WooCommerce keeps under a code of its own goes on it by its name.
+* The suggested privacy policy says that the billing company, address and VAT number are sent to VeliraPay. Copy it into your policy again.
 
 = 0.4.15 =
 * An order cancelled and then opened again by the merchant is no longer cancelled a second time for the same voided invoice.

@@ -2,7 +2,7 @@
 
 All notable changes to this plugin are documented here. It follows [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 0.4.16 - 2027-01-01
 
 - Cancelling, trashing or deleting an unpaid order voids its VeliraPay invoice also when the order was last tried with another payment method, rather than leaving the invoice payable.
 - An order paid with another payment method has its VeliraPay invoice voided from WP-Cron, so the customer cannot pay it a second time. One VeliraPay itself was paid for keeps its invoice, and a payment already on its way to the invoice is noted on the order.
