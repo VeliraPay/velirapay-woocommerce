@@ -320,6 +320,38 @@ final class HandlerTest extends TestCase
         $this->assertStringContainsString('the customer has paid twice', $order->notes[0]);
     }
 
+    /**
+     * An order opened again after its invoice was paid has that invoice replaced, and its delivery can still be on its way.
+     */
+    public function test_a_replaced_invoice_that_already_paid_its_order_changes_nothing_when_its_delivery_comes_late(): void
+    {
+        $payload = self::payload('invoice.paid', 'live', ['invoice' => ['code' => 'old000000000', 'number' => 'INV-0041', 'status' => 'paid', 'amount' => '49.90', 'currency' => 'EUR', 'charges' => [['code' => 'z8x6c4v2b0nm', 'status' => 'paid', 'asset' => 'BTC']]]]);
+
+        foreach (['pending', 'processing'] as $status) {
+            $order = new FakeOrder($status);
+            $order->events = ['paid:z8x6c4v2b0nm'];
+
+            $this->handler($order, superseded: ['old000000000' => $order])->handle($payload, Signature::header($payload, self::LIVE_SECRET));
+
+            $this->assertSame($status, $order->status);
+            $this->assertSame([], $order->notes);
+        }
+    }
+
+    public function test_a_refund_of_a_replaced_invoices_charge_is_noted_once_on_its_order(): void
+    {
+        $order = new FakeOrder('pending');
+        $charge = ['code' => 'z8x6c4v2b0nm', 'status' => 'paid', 'asset' => 'BTC', 'refunded_amount' => '0.002500000000000000', 'invoice' => ['code' => 'old000000000', 'number' => 'INV-0041']];
+        $payload = self::payload('charge.refunded', 'live', ['charge' => $charge]);
+
+        foreach (range(1, 2) as $delivery) {
+            $this->handler($order, superseded: ['old000000000' => $order])->handle($payload, Signature::header($payload, self::LIVE_SECRET));
+        }
+
+        $this->assertSame('pending', $order->status);
+        $this->assertSame(['A refund was recorded on charge z8x6c4v2b0nm: 0.0025 BTC refunded in total.'], $order->notes);
+    }
+
     public function test_a_late_payment_on_a_replaced_invoice_is_noted_on_its_order(): void
     {
         $order = new FakeOrder('pending');

@@ -59,6 +59,12 @@ final class WooCommerceOrder implements Order
     public const EVENTS_META = '_velirapay_events';
 
     /**
+     * What the marker of a paid invoice the order replaced starts with, before its code: what was remembered earlier is
+     * not about the order's invoice.
+     */
+    public const PAID_INVOICE_REPLACED = 'paid-invoice-replaced:';
+
+    /**
      * How many event ids are kept for deduplication.
      */
     private const EVENTS_KEPT = 100;
@@ -368,9 +374,13 @@ final class WooCommerceOrder implements Order
      */
     public function markPaid(string $transactionId, string $note): void
     {
-        // WooCommerce answers true though the store refused the save, which only reading the order again shows.
-        if (! $this->order->payment_complete($transactionId)
-            || ($this->order->get_date_paid() !== null && self::current($this->order)->get_date_paid() === null)) {
+        $completed = $this->order->payment_complete($transactionId);
+        $saved = self::current($this->order);
+
+        // WooCommerce answers true though the store refused the save, which only reading the order again shows: by its
+        // payment date, or by its transaction where it keeps the date of an earlier payment.
+        if (! $completed || ($this->order->get_date_paid() !== null && $saved->get_date_paid() === null)
+            || $saved->get_transaction_id() !== $this->order->get_transaction_id()) {
             throw new \RuntimeException('WooCommerce could not complete the payment.');
         }
 

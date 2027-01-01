@@ -19,6 +19,11 @@ final class StatusSync
     private const UNPAID_STATUSES = ['pending', 'failed', 'on-hold'];
 
     /**
+     * The statuses of an order the customer can pay, which one the merchant opens again is put back to.
+     */
+    private const OPENED_STATUSES = ['pending', 'failed'];
+
+    /**
      * The statuses of an order its paid invoice moves, as WooCommerce's payment_complete() does: those still waiting for
      * payment, and a cancelled one, which is brought back.
      */
@@ -94,7 +99,7 @@ final class StatusSync
                 $seen,
                 $asset,
                 $code,
-            ), detectedCharge: $code),
+            ), $code, detected: true),
             'charge.underpaid' => $this->holdWhileUnpaid($order, self::comesBack($order)
                 ? sprintf(
                     /* translators: 1: amount received, 2: amount due, 3: coin, 4: charge code */
@@ -111,7 +116,7 @@ final class StatusSync
                     $due,
                     $asset,
                     $code,
-                )),
+                ), $code),
             'charge.paid' => $order->addNote(sprintf(
                 /* translators: 1: charge code, 2: amount, 3: coin */
                 __('Charge %1$s was paid: %2$s %3$s received.', 'velirapay-for-woocommerce'),
@@ -151,7 +156,7 @@ final class StatusSync
                         $seen,
                         $asset,
                         $code,
-                    ))),
+                    )), $code),
             'charge.refunded' => $this->noteRefund($order, $code, $asset, self::amount($charge['refunded_amount'] ?? null)),
             'payout.sent', 'payout.confirmed' => $this->notePayout($order, $event, $code, $asset, $payout),
             default => $order->addNote(sprintf(
@@ -246,7 +251,8 @@ final class StatusSync
 
     /**
      * Apply a webhook event about an invoice the order used before it was replaced: money reaching it is held for the
-     * merchant to sort out, never counted as the order's payment, and anything else about it is left alone.
+     * merchant to sort out, never counted as the order's payment, unless it is the payment the order was opened again
+     * after, a refund is noted, and anything else about it is left alone.
      *
      * @param  string  $event  The event type, such as "invoice.paid".
      * @param  array<array-key, mixed>  $data  The delivery's data: the invoice, or the charge and its transfer.
@@ -263,7 +269,7 @@ final class StatusSync
             : ($transfer['amount'] ?? $charge['asset_amount'] ?? null));
 
         match ($event) {
-            'invoice.paid' => $this->holdForSupersededPayment($order, $invoice, $number),
+            'invoice.paid' => $this->wasApplied($order, $invoice) ? null : $this->holdForSupersededPayment($order, $invoice, $number),
             'charge.payment_detected', 'charge.underpaid', 'charge.late_payment' => $order->addNote(sprintf(
                 /* translators: 1: amount, 2: coin, 3: charge code, 4: invoice number */
                 __('A payment of %1$s %2$s reached charge %3$s of VeliraPay invoice %4$s, which this order used before it was replaced. Check it in the VeliraPay dashboard.', 'velirapay-for-woocommerce'),
@@ -272,6 +278,7 @@ final class StatusSync
                 self::text($charge['code'] ?? null),
                 $number,
             )),
+            'charge.refunded' => $this->noteRefund($order, self::text($charge['code'] ?? null), $asset, self::amount($charge['refunded_amount'] ?? null)),
             default => null,
         };
     }
@@ -286,7 +293,7 @@ final class StatusSync
         $charge = self::chargeWithStatus($invoice, 'paid');
         $paid = trim(WooCommerceOrder::invoiceAmount($invoice['amount'] ?? null).' '.self::text($invoice['currency'] ?? null));
 
-        if ($order->isPaid()) {
+        if (self::isSettled($order)) {
             $order->addNote(sprintf(
                 /* translators: 1: invoice number, 2: charge code, 3: amount and currency */
                 __('VeliraPay invoice %1$s, which this order used before it was replaced, was paid as well (charge %2$s, %3$s): the customer has paid twice. Refund the extra payment from your wallet and record it in the VeliraPay dashboard.', 'velirapay-for-woocommerce'),
@@ -339,6 +346,51 @@ final class StatusSync
     }
 
     /**
+     * Determine if an order waits for the customer to pay again though its paid invoice was already applied to it, as one
+     * the merchant opened again after that payment does.
+     *
+     * @param  array<array-key, mixed>  $invoice
+     */
+    public function waitsForAnotherInvoice(Order $order, array $invoice): bool
+    {
+        return in_array($order->status(), self::OPENED_STATUSES, true) && $this->wasApplied($order, $invoice);
+    }
+
+    /**
+     * Determine if a paid invoice was already applied to the order, so applying it again changes nothing: its charge
+     * completed the order, or the order was held for a payment the merchant accepted or for another total. Without that, as
+     * when WooCommerce could not save the completion, the invoice still has the order to complete.
+     *
+     * @param  array<array-key, mixed>  $invoice
+     */
+    private function wasApplied(Order $order, array $invoice): bool
+    {
+        $charge = $this->payingCharge($order, $invoice);
+
+        return self::wasCompletedBy($order, $charge)
+            || ($this->wasAccepted($order, $charge, $invoice) && $order->hasHandledEvent('accepted:'.$charge))
+            || (! self::covers($invoice, $order) && $order->hasHandledEvent('amount-mismatch:'.self::text($invoice['code'] ?? $invoice['id'] ?? null)));
+    }
+
+    /**
+     * Determine if a charge completed the order before: it is remembered as having done so, or is the order's
+     * transaction, which tells on an order that remembers no charge.
+     */
+    private static function wasCompletedBy(Order $order, string $charge): bool
+    {
+        return $charge !== '' && ($order->transactionId() === $charge || $order->hasHandledEvent('paid:'.$charge));
+    }
+
+    /**
+     * Determine if the order is paid, rather than waiting for payment again with the date of an earlier one, which
+     * WooCommerce keeps.
+     */
+    private static function isSettled(Order $order): bool
+    {
+        return $order->isPaid() && ! in_array($order->status(), self::UNPAID_STATUSES, true);
+    }
+
+    /**
      * Record the payment with the charge that paid the invoice, once, moving an order still waiting for payment, or a
      * cancelled one, as WooCommerce's payment_complete() does. An order the invoice no longer covers is held instead, in
      * any status, and one whose invoice was paid by accepting a short or late payment is held when it is one of those;
@@ -352,10 +404,9 @@ final class StatusSync
 
         // An order put back to waiting for payment keeps the date of an earlier one, which this payment is not while it was made with another
         // transaction and never completed the order before.
-        $waitsAgain = in_array($order->status(), ['pending', 'failed'], true) && $charge !== '' && $order->transactionId() !== $charge
-            && ! $order->hasHandledEvent('paid:'.$charge);
+        $waitsAgain = ! self::isSettled($order) && $charge !== '' && ! self::wasCompletedBy($order, $charge);
 
-        if ($order->isPaid() && ! $waitsAgain) {
+        if (($order->isPaid() && ! $waitsAgain) || $this->waitsForAnotherInvoice($order, $invoice)) {
             return;
         }
 
@@ -603,14 +654,14 @@ final class StatusSync
     }
 
     /**
-     * Put the order on hold while a payment is confirming or short, keeping the note either way. A cancelled order only
-     * gets the note.
+     * Put the order on hold while a payment is confirming or short, keeping the note either way. A paid or cancelled order
+     * only gets the note.
      *
      * @param  string  $detectedCharge  The charge a transfer was seen for, when that is why the order is held.
      */
     private function hold(Order $order, string $note, string $detectedCharge = ''): void
     {
-        if ($order->isPaid() || $order->status() === 'cancelled') {
+        if (self::isSettled($order) || $order->status() === 'cancelled') {
             $order->addNote($note);
 
             return;
@@ -619,12 +670,12 @@ final class StatusSync
         if ($order->status() === 'on-hold') {
             $order->addNote($note);
 
-            if ($detectedCharge !== '' && ! $order->hasHandledEvent('detected:'.$detectedCharge) && $this->hasOpenDetection($order)) {
+            if ($detectedCharge !== '' && ! self::isHeldFor($order, 'detected:'.$detectedCharge) && $this->hasOpenDetection($order)) {
                 $order->rememberEvent('detected:'.$detectedCharge);
             }
 
             // Held for more than a transfer seen on chain, so the order stays held should that transfer never confirm.
-            if ($detectedCharge === '' && ! $order->hasHandledEvent('held')) {
+            if ($detectedCharge === '' && ! self::isHeldFor($order, 'held')) {
                 $order->rememberEvent('held');
             }
 
@@ -664,9 +715,8 @@ final class StatusSync
         $neverConfirmed = $code !== ''
             && ($charge['transactions'] ?? null) === []
             && $order->status() === 'on-hold'
-            && ! $order->isPaid()
-            && $order->hasHandledEvent('detected:'.$code)
-            && ! $order->hasHandledEvent('held')
+            && self::isHeldFor($order, 'detected:'.$code)
+            && ! self::isHeldFor($order, 'held')
             && ! $this->hasOpenDetection($order);
 
         if (! $neverConfirmed) {
@@ -717,12 +767,16 @@ final class StatusSync
     }
 
     /**
-     * Put an order still waiting for payment on hold, and only note it on any other, a cancelled one included.
+     * Put an order still waiting for payment on hold, and only note it on any other, a cancelled one included, or when the
+     * news is of a charge that already completed the order or was accepted for it, before the merchant opened it again.
+     *
+     * @param  string  $charge  The charge the news is of.
+     * @param  bool  $detected  Whether the order is held for a transfer seen to that charge.
      */
-    private function holdWhileUnpaid(Order $order, string $note, string $detectedCharge = ''): void
+    private function holdWhileUnpaid(Order $order, string $note, string $charge = '', bool $detected = false): void
     {
-        if (in_array($order->status(), self::UNPAID_STATUSES, true)) {
-            $this->hold($order, $note, $detectedCharge);
+        if (in_array($order->status(), self::UNPAID_STATUSES, true) && ! self::wasCompletedBy($order, $charge) && ! $order->hasHandledEvent('accepted:'.$charge)) {
+            $this->hold($order, $note, $detected ? $charge : '');
 
             return;
         }
@@ -739,12 +793,12 @@ final class StatusSync
     {
         $charge = self::chargeWithStatus($invoice, 'underpaid');
 
-        if ($charge === '' || $order->isPaid() || ! in_array($order->status(), self::UNPAID_STATUSES, true)) {
+        if ($charge === '' || ! in_array($order->status(), self::UNPAID_STATUSES, true)) {
             return;
         }
 
         // A hold for an unconfirmed transfer must survive that transfer disappearing once a short payment is known.
-        if ($order->status() === 'on-hold' && ($order->hasHandledEvent('held') || ! $this->hasOpenDetection($order))) {
+        if ($order->status() === 'on-hold' && (self::isHeldFor($order, 'held') || ! $this->hasOpenDetection($order))) {
             return;
         }
 
@@ -853,7 +907,7 @@ final class StatusSync
      */
     private function hasOpenDetection(Order $order): bool
     {
-        $events = array_flip($order->handledEvents());
+        $events = array_flip(self::eventsSincePaid($order));
 
         foreach ($events as $event => $index) {
             if (str_starts_with((string) $event, 'detected:') && ! isset($events['closed-empty:'.substr((string) $event, 9)])) {
@@ -862,5 +916,32 @@ final class StatusSync
         }
 
         return false;
+    }
+
+    /**
+     * Determine if the order is held for what an event or marker says, leaving out what held it before it was last paid.
+     */
+    private static function isHeldFor(Order $order, string $event): bool
+    {
+        return in_array($event, self::eventsSincePaid($order), true);
+    }
+
+    /**
+     * Get the events and markers applied since the order was last paid, or held with its invoice paid: what was seen
+     * before says nothing of an order the merchant has opened again since.
+     *
+     * @return list<string>
+     */
+    private static function eventsSincePaid(Order $order): array
+    {
+        $events = $order->handledEvents();
+
+        for ($last = count($events) - 1; $last >= 0; $last--) {
+            if (preg_match('/^(?:paid|accepted|amount-mismatch):/', $events[$last]) === 1) {
+                return array_slice($events, $last + 1);
+            }
+        }
+
+        return $events;
     }
 }

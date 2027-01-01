@@ -110,6 +110,141 @@ final class GatewayTest extends TestCase
         $this->assertSame(['Charge charge1042 is underpaid. Check it in the VeliraPay dashboard.'], array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
     }
 
+    /**
+     * Ways a paid invoice was applied to its order before the merchant opened it again: what the charge says of its
+     * acceptance, the invoice's total, and whether the order kept what was applied, as one completed before that was kept did not.
+     *
+     * @return iterable<string, array{string|null, string, bool}>
+     */
+    public static function appliedInvoices(): iterable
+    {
+        yield 'completed by it' => [null, '49.90', true];
+        yield 'completed by it before its charge was remembered' => [null, '49.90', false];
+        yield 'held for an accepted payment' => ['2026-12-28T10:00:00.000000Z', '49.90', true];
+        yield 'held for another total' => [null, '39.90', true];
+    }
+
+    #[DataProvider('appliedInvoices')]
+    public function test_an_order_opened_again_after_its_invoice_was_paid_gets_a_new_invoice(?string $acceptedAt, string $amount, bool $remembered): void
+    {
+        $paid = self::paidInvoiceJson('oldinvoice12', 'charge1042', $amount, $acceptedAt);
+
+        foreach (['pending', 'failed'] as $status) {
+            foreach (['49.90', '64.90'] as $total) {
+                $this->sent = [];
+                $order = $this->orderWithInvoice();
+                $this->route([
+                    'GET invoices/oldinvoice12' => [200, $paid],
+                    'POST invoices' => [201, self::invoiceJson('newinvoice34', 'open', $total)],
+                ]);
+                $gateway = $this->gateway();
+
+                $gateway->process_payment(1042);
+                $this->assertSame($acceptedAt === null && $amount === '49.90' ? 'processing' : 'on-hold', $order->get_status());
+
+                if (! $remembered) {
+                    $order->delete_meta_data(WooCommerceOrder::EVENTS_META);
+                }
+
+                $order->set_total($total);
+                $order->set_status($status);
+
+                $this->assertSame(['result' => 'success', 'redirect' => 'https://velirapay.com/i/newinvoice34'], $gateway->process_payment(1042));
+                $this->assertSame('newinvoice34', WooCommerceOrder::invoiceCodeOf($order));
+                $this->assertSame(['oldinvoice12'], WooCommerceOrder::supersededInvoiceCodesOf($order));
+                $this->assertSame($status, $order->get_status());
+
+                $this->deliver('invoice.paid', ['invoice' => ['code' => 'newinvoice34', 'number' => 'INV-0043', 'status' => 'paid', 'amount' => $total, 'currency' => 'EUR', 'charges' => [['code' => 'charge1043', 'status' => 'paid', 'accepted_at' => null]]]]);
+
+                $this->assertSame('processing', $order->get_status());
+                $this->assertSame('charge1043', $order->get_transaction_id());
+            }
+        }
+    }
+
+    /**
+     * WooCommerce can fail to save a completion, by saying so or only by the order reading back as it was, also when what
+     * was applied before no longer says what the invoice does now.
+     */
+    public function test_an_order_whose_completion_could_not_be_saved_never_gets_a_second_invoice(): void
+    {
+        $refusing = static fn (): WC_Order => new class(1042) extends WC_Order
+        {
+            public function payment_complete(mixed $transactionId = ''): bool
+            {
+                return false;
+            }
+        };
+        $forgetting = static fn (): WC_Order => new class(1042) extends WC_Order
+        {
+            public function payment_complete(mixed $transactionId = ''): bool
+            {
+                $GLOBALS['velirapay_test_orders'] = [1042 => clone $this];
+
+                return parent::payment_complete((string) $transactionId);
+            }
+        };
+
+        foreach ([$refusing, $forgetting] as $store) {
+            foreach ([[], ['amount-mismatch:oldinvoice12'], ['accepted:charge1042']] as $events) {
+                $this->sent = [];
+                $order = $this->orderWithInvoice($store());
+                $order->update_meta_data(WooCommerceOrder::EVENTS_META, $events);
+                $this->route(['GET invoices/oldinvoice12' => [200, self::paidInvoiceJson('oldinvoice12', 'charge1042')]]);
+
+                $result = $this->gateway()->process_payment(1042);
+
+                $this->assertSame(['result' => 'success', 'redirect' => $this->gateway()->get_return_url($order)], $result);
+                $this->assertSame([['GET invoices/oldinvoice12', null]], $this->sent);
+            }
+        }
+    }
+
+    /**
+     * An order opened again after a payment by card keeps its date, and a store that loses the completion can still keep
+     * what is remembered on the order after it.
+     */
+    public function test_an_order_opened_again_whose_completion_could_not_be_saved_never_gets_a_second_invoice(): void
+    {
+        $stored = $this->orderWithInvoice();
+        $stored->payment_complete('ch_card');
+        $stored->set_status('pending');
+        $order = new class(1042, $stored) extends WC_Order
+        {
+            public function __construct(int $id, private WC_Order $stored)
+            {
+                parent::__construct($id);
+                parent::payment_complete('ch_card');
+                $this->set_status('pending');
+                $this->update_meta_data(WooCommerceOrder::INVOICE_CODE_META, 'oldinvoice12');
+            }
+
+            public function payment_complete(mixed $transactionId = ''): bool
+            {
+                $GLOBALS['velirapay_test_orders'] = [1042 => $this->stored];
+
+                return parent::payment_complete((string) $transactionId);
+            }
+
+            public function save(): int
+            {
+                $this->stored->update_meta_data(WooCommerceOrder::EVENTS_META, (new WooCommerceOrder($this))->handledEvents());
+
+                return parent::save();
+            }
+        };
+        $GLOBALS['velirapay_test_orders'] = [1042 => $order];
+        $this->route(['GET invoices/oldinvoice12' => [200, self::paidInvoiceJson('oldinvoice12', 'charge1042')]]);
+
+        $this->assertSame('success', $this->gateway()->process_payment(1042)['result']);
+        $this->assertSame([['GET invoices/oldinvoice12', null]], $this->sent);
+        $this->assertSame('pending', $stored->get_status());
+
+        $this->assertSame('success', $this->gateway()->process_payment(1042)['result']);
+        $this->assertSame('processing', $stored->get_status());
+        $this->assertSame('charge1042', $stored->get_transaction_id());
+    }
+
     public function test_a_replacement_whose_creation_fails_leaves_no_voided_invoice_current_for_its_void_to_cancel_the_order(): void
     {
         $order = $this->orderWithOutdatedInvoice();
@@ -1045,6 +1180,18 @@ final class GatewayTest extends TestCase
     }
 
     /**
+     * Make an order, or order 1042, the store's, with an invoice made in live mode.
+     */
+    private function orderWithInvoice(WC_Order $order = new WC_Order(1042)): WC_Order
+    {
+        $order->update_meta_data(WooCommerceOrder::INVOICE_CODE_META, 'oldinvoice12');
+        $order->update_meta_data(WooCommerceOrder::INVOICE_MODE_META, 'live');
+        $GLOBALS['velirapay_test_orders'] = [1042 => $order];
+
+        return $order;
+    }
+
+    /**
      * Create order 1042, now coming to 64.90 EUR, whose invoice was raised for 49.90.
      */
     private function orderWithOutdatedInvoice(): WC_Order
@@ -1102,6 +1249,22 @@ final class GatewayTest extends TestCase
             'currency' => 'EUR',
             'hosted_url' => 'https://velirapay.com/i/'.$code,
             'charges' => [],
+        ]]);
+    }
+
+    /**
+     * Build an invoice one charge paid as the API returns it.
+     */
+    private static function paidInvoiceJson(string $code, string $charge, string $amount = '49.90', ?string $acceptedAt = null): string
+    {
+        return (string) json_encode(['data' => [
+            'id' => $code,
+            'number' => 'INV-'.$code,
+            'status' => 'paid',
+            'amount' => $amount,
+            'currency' => 'EUR',
+            'hosted_url' => 'https://velirapay.com/i/'.$code,
+            'charges' => [['id' => $charge, 'status' => 'paid', 'accepted_at' => $acceptedAt]],
         ]]);
     }
 

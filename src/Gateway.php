@@ -583,7 +583,8 @@ final class Gateway extends WC_Payment_Gateway
     }
 
     /**
-     * Get the order's open invoice, or create one.
+     * Get the order's open invoice, or create one. A paid invoice is answered too, unless it was already applied to the
+     * order before the merchant opened it again: the customer then pays a new one.
      *
      * @return array<string, mixed>
      *
@@ -606,7 +607,11 @@ final class Gateway extends WC_Payment_Gateway
         if ($existing !== null && $status === 'paid') {
             Plugin::applyInvoice($order, $code, $existing);
 
-            return $existing;
+            if (! Plugin::waitsForAnotherInvoice($order, $code, $existing)) {
+                return $existing;
+            }
+
+            $order = WooCommerceOrder::current($order);
         }
 
         // Missing totals cannot tell us whether the order changed and its invoice should be voided.
@@ -643,6 +648,10 @@ final class Gateway extends WC_Payment_Gateway
 
         // An invoice that can no longer be paid is set aside before it is replaced, as an outdated one is before its void.
         if ($existing !== null && $status !== 'open') {
+            if ($status === 'paid') {
+                (new WooCommerceOrder($order))->rememberEvent(WooCommerceOrder::PAID_INVOICE_REPLACED.$code);
+            }
+
             WooCommerceOrder::setInvoiceAside($order, $code);
         }
 

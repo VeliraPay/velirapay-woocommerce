@@ -89,6 +89,24 @@ final class WooCommerceOrderTest extends TestCase
         }
     }
 
+    /**
+     * The date of an earlier payment reads back all the same, so the transaction tells that the new one was not saved.
+     */
+    public function test_a_payment_the_store_did_not_save_on_an_order_opened_again_is_not_taken_for_one(): void
+    {
+        $order = new WC_Order(1042);
+        $order->payment_complete('ch_card');
+        $order->set_status('pending');
+        $GLOBALS['velirapay_test_orders'] = [1042 => clone $order];
+        $wrapped = new WooCommerceOrder($order);
+
+        (new StatusSync)->applyInvoice($wrapped, ['code' => 'w7c2h5j9d3kx', 'status' => 'paid', 'amount' => '49.90', 'currency' => 'EUR', 'charges' => [['id' => 'z8x6c4v2b0nm', 'status' => 'paid', 'accepted_at' => null]]]);
+
+        $this->assertFalse($wrapped->hasHandledEvent('paid:z8x6c4v2b0nm'));
+        $GLOBALS['velirapay_test_orders'] = [1042 => $order];
+        $this->assertSame([], wc_get_order_notes(['order_id' => 1042]));
+    }
+
     public function test_a_kept_request_for_an_invoice_reads_back_byte_for_byte(): void
     {
         $order = new WC_Order(1042);
@@ -118,7 +136,7 @@ final class WooCommerceOrderTest extends TestCase
      */
     protected function tearDown(): void
     {
-        unset($GLOBALS['velirapay_test_orders']);
+        unset($GLOBALS['velirapay_test_orders'], $GLOBALS['velirapay_test_logs']);
 
         parent::tearDown();
     }

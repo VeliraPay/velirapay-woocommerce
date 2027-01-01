@@ -830,6 +830,149 @@ final class StatusSyncTest extends TestCase
         }
     }
 
+    /**
+     * News of a payment that puts an order waiting for payment on hold.
+     *
+     * @return iterable<string, array{string, array<string, mixed>}>
+     */
+    public static function paymentsToHoldFor(): iterable
+    {
+        yield 'a payment confirming' => ['charge.payment_detected', ['charge' => self::charge('pending'), 'transaction' => self::transfer('t1', false)]];
+        yield 'a short payment' => ['charge.underpaid', ['charge' => self::charge('underpaid', ['received_amount' => '0.001', 'transactions' => [self::transfer('t1', true)]])]];
+        yield 'a late payment' => ['charge.late_payment', ['charge' => self::charge('expired', ['transactions' => [self::transfer('t1', false)]]), 'transaction' => self::transfer('t1', false)]];
+    }
+
+    /**
+     * WooCommerce keeps the date of an earlier payment when the merchant opens an order again, which says nothing of the
+     * payment on its way now.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    #[DataProvider('paymentsToHoldFor')]
+    public function test_an_order_opened_again_is_held_for_a_new_payment_and_acted_on_once_it_is_paid(string $event, array $data): void
+    {
+        foreach (['pending', 'failed'] as $status) {
+            foreach (['2026-11-24T10:00:00.000000Z' => 'on-hold', '' => 'processing'] as $acceptedAt => $expected) {
+                $order = self::openedAgain($status);
+                $sync = new StatusSync;
+
+                $sync->applyEvent($order, $event, $data);
+                $this->assertSame('on-hold', $order->status);
+
+                $sync->applyEvent($order, 'invoice.paid', ['invoice' => self::invoice('paid', [['code' => 'k3v9x2m7q8wz', 'status' => 'paid', 'asset' => 'BTC', 'accepted_at' => $acceptedAt === '' ? null : $acceptedAt]])]);
+
+                $this->assertSame($expected, $order->status);
+                $this->assertCount(2, $order->notes);
+                $this->assertSame($expected === 'processing' ? 'k3v9x2m7q8wz' : 'ch_card', $order->transactionId);
+            }
+        }
+    }
+
+    public function test_polling_a_short_payment_holds_an_order_opened_again(): void
+    {
+        $order = self::openedAgain();
+
+        (new StatusSync)->applyInvoice($order, self::invoice('open', [['id' => 'k3v9x2m7q8wz', 'status' => 'underpaid', 'asset' => 'BTC']]));
+
+        $this->assertSame('on-hold', $order->status);
+        $this->assertSame(['Charge k3v9x2m7q8wz is underpaid. Check it in the VeliraPay dashboard.'], $order->notes);
+    }
+
+    public function test_a_payment_for_another_total_holds_an_order_opened_again(): void
+    {
+        $order = self::openedAgain();
+        $order->total = '64.90';
+
+        (new StatusSync)->applyInvoice($order, self::invoice('paid', [['id' => 'k3v9x2m7q8wz', 'status' => 'paid', 'asset' => 'BTC', 'accepted_at' => null]]));
+
+        $this->assertSame('on-hold', $order->status);
+        $this->assertStringContainsString('the order now comes to 64.90 EUR', $order->notes[0]);
+    }
+
+    public function test_a_replaced_invoice_paid_after_all_holds_an_order_opened_again(): void
+    {
+        $order = self::openedAgain();
+
+        (new StatusSync)->applySupersededEvent($order, 'invoice.paid', ['invoice' => self::invoice('paid', [['code' => 'k3v9x2m7q8wz', 'status' => 'paid', 'asset' => 'BTC', 'accepted_at' => null]])]);
+
+        $this->assertSame('on-hold', $order->status);
+        $this->assertStringContainsString('The order was not marked paid', $order->notes[0]);
+    }
+
+    /**
+     * What held the order before its earlier payment, and the transfer of that payment, do not hold it for the new one.
+     */
+    public function test_an_order_opened_again_and_held_for_a_payment_that_never_confirms_waits_for_payment_again(): void
+    {
+        $order = new FakeOrder('pending');
+        $sync = new StatusSync;
+        $sync->applyEvent($order, 'charge.payment_detected', ['charge' => self::charge('pending', ['code' => 'z8x6c4v2b0nm']), 'transaction' => self::transfer('t1', false)]);
+        $sync->applyEvent($order, 'charge.underpaid', ['charge' => self::charge('underpaid', ['code' => 'z8x6c4v2b0nm'])]);
+        $sync->applyEvent($order, 'invoice.paid', ['invoice' => self::invoice('paid', [['code' => 'z8x6c4v2b0nm', 'status' => 'paid', 'asset' => 'BTC', 'accepted_at' => null]])]);
+        $this->assertSame('processing', $order->status);
+        $order->status = 'pending';
+
+        $sync->applyEvent($order, 'charge.payment_detected', ['charge' => self::charge('pending'), 'transaction' => self::transfer('t2', false)]);
+        $this->assertSame('on-hold', $order->status);
+        $sync->applyEvent($order, 'charge.expired', ['charge' => self::charge('expired', ['transactions' => []])]);
+
+        $this->assertSame('pending', $order->status);
+    }
+
+    /**
+     * A paid order the merchant put on hold is not waiting for the transfer of another charge seen before it was paid.
+     */
+    public function test_a_paid_order_put_on_hold_by_the_merchant_is_not_sent_back_to_waiting_for_payment(): void
+    {
+        $order = new FakeOrder('pending');
+        $sync = new StatusSync;
+        $sync->applyEvent($order, 'charge.payment_detected', ['charge' => self::charge('pending'), 'transaction' => self::transfer('t1', false)]);
+        $sync->applyEvent($order, 'invoice.paid', ['invoice' => self::invoice('paid', [['code' => 'z8x6c4v2b0nm', 'status' => 'paid', 'asset' => 'BTC', 'accepted_at' => null]])]);
+        $order->status = 'on-hold';
+
+        $sync->applyEvent($order, 'charge.expired', ['charge' => self::charge('expired', ['transactions' => []])]);
+
+        $this->assertSame('on-hold', $order->status);
+    }
+
+    /**
+     * News of the charge that already paid the order, or was accepted for it, can arrive after the merchant opened it again.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    #[DataProvider('paymentsToHoldFor')]
+    public function test_late_news_of_the_charge_that_paid_an_order_does_not_hold_it_once_opened_again(string $event, array $data): void
+    {
+        foreach (['paid:k3v9x2m7q8wz', 'accepted:k3v9x2m7q8wz', null] as $remembered) {
+            $order = self::openedAgain();
+            $remembered === null ? $order->transactionId = 'k3v9x2m7q8wz' : $order->events[] = $remembered;
+
+            (new StatusSync)->applyEvent($order, $event, $data);
+
+            $this->assertSame('pending', $order->status, $remembered ?? 'the transaction');
+            $this->assertCount(1, $order->notes);
+        }
+    }
+
+    /**
+     * The merchant raised the total of an order whose payment they had accepted, then opened it for the customer to pay.
+     */
+    public function test_an_accepted_payment_does_not_hold_an_order_opened_again_for_another_total(): void
+    {
+        $order = new FakeOrder('pending');
+        $sync = new StatusSync;
+        $paid = self::invoice('paid', [['code' => 'k3v9x2m7q8wz', 'status' => 'paid', 'asset' => 'BTC', 'accepted_at' => '2026-11-24T10:00:00.000000Z']]);
+        $sync->applyInvoice($order, $paid);
+        $this->assertSame('on-hold', $order->status);
+
+        $order->total = '64.90';
+        $order->status = 'pending';
+        $sync->applyInvoice($order, $paid);
+
+        $this->assertSame('pending', $order->status);
+        $this->assertCount(1, $order->notes);
+    }
+
     public function test_a_stale_void_poll_does_not_cancel_an_order_held_for_an_accepted_payment(): void
     {
         $order = new FakeOrder('pending');
@@ -881,6 +1024,18 @@ final class StatusSyncTest extends TestCase
 
         $this->assertSame('pending', $order->status);
         $this->assertSame([], $order->notes);
+    }
+
+    /**
+     * Build an order the merchant opened again after a payment by card, whose date and transaction WooCommerce keeps.
+     */
+    private static function openedAgain(string $status = 'pending'): FakeOrder
+    {
+        $order = new FakeOrder($status);
+        $order->hasPaymentDate = true;
+        $order->transactionId = 'ch_card';
+
+        return $order;
     }
 
     /**

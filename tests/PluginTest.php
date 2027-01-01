@@ -235,6 +235,87 @@ final class PluginTest extends TestCase
     }
 
     /**
+     * The order waits for a new payment, which its paid invoice cannot bring, so its stock is not held for it.
+     */
+    public function test_the_hold_stock_timer_cancels_an_order_opened_again_after_its_invoice_was_paid(): void
+    {
+        $order = $this->pendingOrder();
+        $this->answer(200, '{"data":{"id":"invoice1042","number":"INV-0042","status":"paid","amount":"49.90","currency":"EUR","charges":[{"id":"k3v9x2m7q8wz","status":"paid","asset":"BTC"}]}}');
+        $this->assertFalse(Plugin::keepOrderBeingPaid(true, $order));
+        $order->set_status('pending');
+
+        $this->assertTrue(Plugin::keepOrderBeingPaid(true, $order));
+
+        $order->delete_meta_data(WooCommerceOrder::EVENTS_META);
+        $this->assertTrue(Plugin::keepOrderBeingPaid(true, $order));
+        $this->assertSame('pending', $order->get_status());
+    }
+
+    /**
+     * An order held for its payment has no payment date, so its void, refused because the invoice was paid, applies the invoice again.
+     */
+    public function test_an_order_opened_again_after_its_payment_was_held_stays_cancelled_once_the_timer_cancels_it(): void
+    {
+        foreach (['accepted' => ['49.90', '"2026-12-28T10:00:00.000000Z"'], 'for another total' => ['39.90', 'null']] as $case => [$amount, $acceptedAt]) {
+            unset($GLOBALS['velirapay_test_events']);
+            $order = $this->pendingOrder();
+            $this->route([
+                'GET invoices/invoice1042' => [200, '{"data":{"id":"invoice1042","status":"paid","amount":"'.$amount.'","currency":"EUR","charges":[{"id":"charge1042","status":"paid","accepted_at":'.$acceptedAt.'}]}}'],
+                'POST invoices/invoice1042/void' => [409, '{"message":"This invoice was already paid."}'],
+            ]);
+            Plugin::checkStatus($order);
+            $this->assertSame('on-hold', $order->get_status(), $case);
+            $order->set_status('pending');
+            $notes = wc_get_order_notes(['order_id' => 1042]);
+
+            $this->assertTrue(Plugin::keepOrderBeingPaid(true, $order), $case);
+            $order->set_status('cancelled');
+            Plugin::voidInvoiceOfCancelledOrder(1042, $order);
+            $this->assertSame([[Plugin::SETTLE_HOOK, [1042]]], $this->scheduled(), $case);
+            Plugin::settlePaidOrder(1042);
+
+            $this->assertSame('cancelled', $order->get_status(), $case);
+            $this->assertEquals($notes, wc_get_order_notes(['order_id' => 1042]), $case);
+        }
+    }
+
+    /**
+     * Checkout can replace the paid invoice while the timer waits for VeliraPay's answer, and the customer is then about to pay the new one.
+     */
+    public function test_the_hold_stock_timer_keeps_an_order_opened_again_whose_paid_invoice_was_just_replaced(): void
+    {
+        $order = $this->pendingOrder();
+        $order->update_meta_data(WooCommerceOrder::EVENTS_META, ['paid:k3v9x2m7q8wz']);
+        $current = clone $order;
+        WooCommerceOrder::rememberInvoice($current, ['id' => 'newinvoice34'], 'live');
+        $GLOBALS['velirapay_test_http'] = static function () use ($current): array {
+            $GLOBALS['velirapay_test_orders'] = [1042 => $current];
+
+            return ['status' => 200, 'body' => '{"data":{"id":"invoice1042","status":"paid","amount":"49.90","currency":"EUR","charges":[{"id":"k3v9x2m7q8wz","status":"paid","accepted_at":null}]}}'];
+        };
+
+        $this->assertFalse(Plugin::keepOrderBeingPaid(true, $order));
+    }
+
+    public function test_an_order_whose_completion_could_not_be_saved_is_kept_from_the_hold_stock_timer(): void
+    {
+        $order = new class(1042) extends WC_Order
+        {
+            public function payment_complete(mixed $transactionId = ''): bool
+            {
+                return false;
+            }
+        };
+        $order->update_meta_data(WooCommerceOrder::INVOICE_CODE_META, 'invoice1042');
+        $this->pendingOrder();
+        $GLOBALS['velirapay_test_orders'] = [1042 => $order];
+        $this->answer(200, '{"data":{"id":"invoice1042","status":"paid","amount":"49.90","currency":"EUR","charges":[{"id":"k3v9x2m7q8wz","status":"paid","accepted_at":null}]}}');
+
+        $this->assertFalse(Plugin::keepOrderBeingPaid(true, $order));
+        $this->assertSame('pending', $order->get_status());
+    }
+
+    /**
      * Invoices nobody is paying, and answers that never change.
      *
      * @return iterable<string, array{int, string}>
@@ -641,6 +722,37 @@ final class PluginTest extends TestCase
 
         $this->assertSame([], $this->scheduled());
         $this->assertSame([], $this->sent);
+    }
+
+    /**
+     * What VeliraPay was paid with an invoice the order replaced since says nothing of its current one, which the customer
+     * could still pay.
+     */
+    public function test_an_order_opened_again_and_then_paid_by_card_voids_the_invoice_it_was_given_meanwhile(): void
+    {
+        $order = $this->pendingOrder();
+        $order->update_meta_data(WooCommerceOrder::INVOICE_MODE_META, 'live');
+        $this->route([
+            'GET invoices/invoice1042' => [200, '{"data":{"id":"invoice1042","status":"paid","amount":"49.90","currency":"EUR","charges":[{"id":"charge1042","status":"paid","accepted_at":null}]}}'],
+            'POST invoices' => [201, '{"data":{"id":"invoice1043","number":"INV-1043","status":"open","amount":"49.90","currency":"EUR","hosted_url":"https://velirapay.com/i/invoice1043","charges":[]}}'],
+        ]);
+        Plugin::gateway()->process_payment(1042);
+        $this->assertSame('processing', $order->get_status());
+        $order->set_status('pending');
+        Plugin::gateway()->process_payment(1042);
+        $this->assertSame('invoice1043', WooCommerceOrder::invoiceCodeOf($order));
+
+        $order->set_payment_method('stripe');
+        $order->payment_complete('ch_example');
+        Plugin::voidInvoiceOfOrderPaidAnotherWay(1042);
+
+        $this->assertSame([[Plugin::VOID_HOOK, [1042, 'invoice1043', 1, 'live']]], $this->scheduled());
+
+        unset($GLOBALS['velirapay_test_events']);
+        (new WooCommerceOrder($order))->rememberEvent('paid:charge1043');
+        Plugin::voidInvoiceOfOrderPaidAnotherWay(1042);
+
+        $this->assertSame([], $this->scheduled());
     }
 
     public function test_a_void_scheduled_for_a_paid_order_is_dropped_once_the_order_waits_for_payment_again(): void

@@ -495,9 +495,10 @@ final class Plugin
     /**
      * Keep WooCommerce's hold stock timer from cancelling an order whose invoice a customer is paying: a charge inside
      * its rate lock, a transfer confirming or a short payment. The invoice is read with the key of the mode it was made
-     * in, and one found paid is applied instead. The filter only ever vetoes. An order whose mode has no key that can
-     * read the invoice is kept while it may still be paid, and a test order once the store is back in live mode, or one
-     * made before its mode was kept that the current key cannot read, is left to the timer.
+     * in, and one found paid is applied instead, unless it already was before the merchant opened the order again, which is
+     * left to the timer. The filter only ever vetoes. An order whose mode has no key that can read the invoice is kept
+     * while it may still be paid, and a test order once the store is back in live mode, or one made before its mode was
+     * kept that the current key cannot read, is left to the timer.
      */
     public static function keepOrderBeingPaid(mixed $shouldCancel, mixed $order = null): mixed
     {
@@ -549,7 +550,7 @@ final class Plugin
         if ($status === 'paid' || $paying) {
             self::applyInvoice($order, $code, $invoice);
 
-            return false;
+            return $status === 'paid' && self::waitsForAnotherInvoice($order, $code, $invoice) ? $shouldCancel : false;
         }
 
         return $shouldCancel;
@@ -927,6 +928,19 @@ final class Plugin
     }
 
     /**
+     * Determine if an order, as it is now, waits for the customer to pay again though its paid invoice was already
+     * applied to it, as one the merchant opened again after that payment does.
+     *
+     * @param  array<string, mixed>  $invoice
+     */
+    public static function waitsForAnotherInvoice(WC_Order $order, string $code, array $invoice): bool
+    {
+        $current = WooCommerceOrder::current($order);
+
+        return WooCommerceOrder::invoiceCodeOf($current) === $code && (new StatusSync)->waitsForAnotherInvoice(new WooCommerceOrder($current), $invoice);
+    }
+
+    /**
      * Look up, without sending it again, the invoices a request whose answer never came back made for an order still
      * waiting for payment, which the customer was never sent to, once an hour has passed since it was last sent: a paid
      * one is applied, unless it is a test invoice and the store is back in live mode, and each open one is voided, set
@@ -1010,7 +1024,8 @@ final class Plugin
 
     /**
      * Determine if an order was paid with another payment method. One whose own VeliraPay invoice was paid, whether that
-     * completed the order, held it or was only noted on it, was not, whatever method it was moved to since.
+     * completed the order, held it or was only noted on it, was not, whatever method it was moved to since; what a paid
+     * invoice the order replaced did says nothing of its own.
      */
     private static function isPaidAnotherWay(WC_Order $order): bool
     {
@@ -1020,7 +1035,11 @@ final class Plugin
             return false;
         }
 
-        foreach ($wrapped->handledEvents() as $event) {
+        foreach (array_reverse($wrapped->handledEvents()) as $event) {
+            if (str_starts_with($event, WooCommerceOrder::PAID_INVOICE_REPLACED)) {
+                return true;
+            }
+
             if (preg_match('/^(?:paid|accepted|amount-mismatch|left-alone):/', $event) === 1) {
                 return false;
             }
