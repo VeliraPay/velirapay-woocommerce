@@ -157,6 +157,8 @@ final class Plugin
         add_filter('woocommerce_payment_gateways', [self::class, 'registerGateway']);
         add_action('woocommerce_api_'.Gateway::ID, [self::class, 'receiveWebhook']);
         add_action('woocommerce_order_status_cancelled', [self::class, 'voidInvoiceOfCancelledOrder'], 10, 2);
+        add_action('woocommerce_payment_complete', [self::class, 'voidInvoiceOfOrderPaidAnotherWay']);
+        add_action('woocommerce_order_status_changed', [self::class, 'voidInvoiceOnPaidStatus'], 10, 4);
         add_action(self::VOID_HOOK, [self::class, 'retryVoid'], 10, 4);
         add_action(self::SETTLE_HOOK, [self::class, 'settlePaidOrder']);
         add_action(self::UNANSWERED_HOOK, [self::class, 'voidUnansweredInvoice'], 10, 2);
@@ -185,7 +187,7 @@ final class Plugin
         }
 
         $paragraphs = [
-            __('When a customer pays with crypto, this store sends VeliraPay (velirapay.com), its crypto payment processor, the available customer details (billing name and billing or account email), the order total and currency, and the order number, to create an invoice the customer then pays on VeliraPay\'s hosted page.', 'velirapay-for-woocommerce'),
+            __('When a customer pays with crypto, this store sends VeliraPay (velirapay.com), its crypto payment processor, the available customer details (billing name, billing or account email, billing company, billing address and VAT number), the order total and currency, and the order number, to create an invoice the customer then pays on VeliraPay\'s hosted page.', 'velirapay-for-woocommerce'),
             __('In live mode, when a customer email address is available, VeliraPay sends the customer, on the store\'s behalf, a receipt when the payment confirms, a notice when it falls short, and a notice of each refund recorded.', 'velirapay-for-woocommerce'),
             sprintf(
                 /* translators: %s: VeliraPay's privacy policy URL */
@@ -302,14 +304,15 @@ final class Plugin
     }
 
     /**
-     * Void the invoice of an order that was cancelled, so the customer cannot pay it any more; those a request whose answer
-     * never came back may have made are looked up and voided from WP-Cron.
+     * Void the invoice of an order that was cancelled, so the customer cannot pay it any more, whatever payment method the
+     * order was last tried with; those a request whose answer never came back may have made are looked up and voided from
+     * WP-Cron.
      */
     public static function voidInvoiceOfCancelledOrder(int $orderId, mixed $order = null): void
     {
         $order = $order instanceof WC_Order ? $order : wc_get_order($orderId);
 
-        if (! $order instanceof WC_Order || $order->get_payment_method() !== Gateway::ID) {
+        if (! $order instanceof WC_Order) {
             return;
         }
 
@@ -323,15 +326,49 @@ final class Plugin
     }
 
     /**
-     * Void the invoice of an order still waiting for payment that is being trashed or deleted, so a payment to it is not
-     * left matching no order. It is voided from WP-Cron, so neither a single removal nor a bulk one waits on VeliraPay,
-     * and retried there; a cancelled order's invoice was voided when it was cancelled.
+     * Void the invoice of an order paid with another payment method, so the customer cannot pay it a second time. It is
+     * voided from WP-Cron, so the checkout that paid the order never waits on VeliraPay, and retried there.
+     */
+    public static function voidInvoiceOfOrderPaidAnotherWay(mixed $orderId, mixed $order = null): void
+    {
+        $order = $order instanceof WC_Order ? $order : (is_numeric($orderId) ? wc_get_order((int) $orderId) : false);
+
+        if (! $order instanceof WC_Order || ! self::isPaidAnotherWay($order)) {
+            return;
+        }
+
+        $code = WooCommerceOrder::invoiceCodeOf($order);
+
+        // WordPress schedules the same event once, so a payment both of WooCommerce's hooks report voids it once.
+        if ($code !== '' && ! (new WooCommerceOrder($order))->hasHandledEvent('void:'.$code)) {
+            wp_schedule_single_event(time(), self::VOID_HOOK, self::voidArguments($order->get_id(), $code, 1, WooCommerceOrder::invoiceModeOf($order)));
+        }
+    }
+
+    /**
+     * Void the invoice of an order that enters a paid status with another payment method, as one the merchant marks paid
+     * or one to be paid on delivery does without WooCommerce's payment_complete().
+     */
+    public static function voidInvoiceOnPaidStatus(mixed $orderId, mixed $from, mixed $to, mixed $order = null): void
+    {
+        $paid = wc_get_is_paid_statuses();
+
+        if (in_array($to, $paid, true) && ! in_array($from, $paid, true)) {
+            self::voidInvoiceOfOrderPaidAnotherWay($orderId, $order);
+        }
+    }
+
+    /**
+     * Void the invoice of an order still waiting for payment that is being trashed or deleted, whatever payment method it
+     * was last tried with, so a payment to it is not left matching no order. It is voided from WP-Cron, so neither a single
+     * removal nor a bulk one waits on VeliraPay, and retried there; a cancelled order's invoice was voided when it was
+     * cancelled.
      */
     public static function voidInvoiceOfRemovedOrder(mixed $orderId, mixed $order = null): void
     {
         $order = $order instanceof WC_Order ? $order : (is_numeric($orderId) ? wc_get_order((int) $orderId) : false);
 
-        if (! $order instanceof WC_Order || $order->get_payment_method() !== Gateway::ID || ! $order->has_status(self::WAITING_STATUSES)) {
+        if (! $order instanceof WC_Order || ! $order->has_status(self::WAITING_STATUSES)) {
             return;
         }
 
@@ -415,9 +452,9 @@ final class Plugin
     }
 
     /**
-     * Try again to void an invoice VeliraPay could not be reached to void, from WP-Cron, while its order is still
-     * cancelled, or trashed, and still names it, as its own or as one it set aside; an order deleted since can no longer
-     * be asked, so its invoice is voided.
+     * Void an invoice from WP-Cron, or try again once VeliraPay could not be reached to void it, while its order is still
+     * cancelled, trashed or paid with another payment method, and still names it, as its own or as one it set aside; an
+     * order deleted since can no longer be asked, so its invoice is voided.
      */
     public static function retryVoid(mixed $orderId, mixed $code, mixed $attempt, mixed $mode = ''): void
     {
@@ -427,7 +464,7 @@ final class Plugin
 
         $order = wc_get_order($orderId);
 
-        if ($order instanceof WC_Order && (! $order->has_status(['cancelled', 'trash']) || ! in_array($code, [WooCommerceOrder::invoiceCodeOf($order), ...WooCommerceOrder::supersededInvoiceCodesOf($order)], true))) {
+        if ($order instanceof WC_Order && ((! $order->has_status(['cancelled', 'trash']) && ! self::isPaidAnotherWay($order)) || ! in_array($code, [WooCommerceOrder::invoiceCodeOf($order), ...WooCommerceOrder::supersededInvoiceCodesOf($order)], true))) {
             return;
         }
 
@@ -969,6 +1006,27 @@ final class Plugin
         return $order->has_status(self::WAITING_STATUSES)
             && WooCommerceOrder::invoiceCodeOf($order) !== ''
             && self::settles(WooCommerceOrder::invoiceModeOf($order));
+    }
+
+    /**
+     * Determine if an order was paid with another payment method. One whose own VeliraPay invoice was paid, whether that
+     * completed the order, held it or was only noted on it, was not, whatever method it was moved to since.
+     */
+    private static function isPaidAnotherWay(WC_Order $order): bool
+    {
+        $wrapped = new WooCommerceOrder($order);
+
+        if ($wrapped->paysThroughGateway() || ! $wrapped->isPaid() || $order->has_status(self::WAITING_STATUSES)) {
+            return false;
+        }
+
+        foreach ($wrapped->handledEvents() as $event) {
+            if (preg_match('/^(?:paid|accepted|amount-mismatch|left-alone):/', $event) === 1) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

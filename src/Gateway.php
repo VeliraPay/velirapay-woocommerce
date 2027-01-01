@@ -254,7 +254,7 @@ final class Gateway extends WC_Payment_Gateway
      */
     public function is_available(): bool
     {
-        if (! parent::is_available() || $this->apiKey() === '' || ! in_array(get_woocommerce_currency(), self::CURRENCIES, true)) {
+        if (! $this->isSetUp()) {
             return false;
         }
 
@@ -267,6 +267,22 @@ final class Gateway extends WC_Payment_Gateway
         $lowest = $this->lowestPayableAmount($due['currency']);
 
         return $lowest !== null && self::cents($due['amount']) >= self::cents($lowest);
+    }
+
+    /**
+     * Determine if the gateway can take a payment at all, whatever the cart comes to, for the block checkout, whose script
+     * compares the total with the smallest one payable as the cart changes. VeliraPay is asked which coins the account
+     * takes only when there is something to pay, as at checkout.
+     */
+    public function canTakePayments(): bool
+    {
+        if (! $this->isSetUp()) {
+            return false;
+        }
+
+        $due = $this->amountDue();
+
+        return $due === null || self::cents($due['amount']) <= 0 || $this->lowestPayableAmount($due['currency']) !== null;
     }
 
     /**
@@ -408,6 +424,14 @@ final class Gateway extends WC_Payment_Gateway
     public function webhookUrl(): string
     {
         return WC()->api_request_url(self::ID, true);
+    }
+
+    /**
+     * Determine if the gateway is enabled, with a key for its mode and a store currency VeliraPay bills in.
+     */
+    private function isSetUp(): bool
+    {
+        return parent::is_available() && $this->apiKey() !== '' && in_array(get_woocommerce_currency(), self::CURRENCIES, true);
     }
 
     /**
@@ -641,22 +665,7 @@ final class Gateway extends WC_Payment_Gateway
             ...self::returnAddresses($this->get_return_url($order), $order->get_checkout_payment_url()),
         ];
 
-        try {
-            $invoice = $this->createInvoice($order, $client, [...$params, ...$billing], $replaced);
-        } catch (ApiException $exception) {
-            if ($billing === [] || ! self::refusesOnlyBillingDetails($exception)) {
-                throw $exception;
-            }
-
-            // Billing details only go on the invoice and the receipt, so ones VeliraPay will not take never stop the payment.
-            $order->add_order_note(sprintf(
-                /* translators: %s: what VeliraPay said about the billing details */
-                __('VeliraPay did not take the billing details, so the invoice was made without them: %s', 'velirapay-for-woocommerce'),
-                $exception->getMessage(),
-            ));
-
-            $invoice = $this->createInvoice($order, $client, $params, $replaced);
-        }
+        $invoice = $this->createInvoiceWithBilling($order, $client, $params, self::withStateName($billing), $replaced);
 
         WooCommerceOrder::rememberInvoice($order, $invoice, $this->mode(), $customer);
 
@@ -903,6 +912,88 @@ final class Gateway extends WC_Payment_Gateway
             'customer_tax_id' => $taxId,
             'customer_address' => $address,
         ], static fn (string|array $value): bool => $value !== '' && $value !== []);
+    }
+
+    /**
+     * Give the state of a billing address by its name where WooCommerce keeps it under a code of its own, such as "TR34"
+     * for Istanbul or "DE-BE" for Berlin: one with a digit in it, or starting with the country's code. Any other, such as
+     * "CA", is the code addresses are written with. It is named only as the address is sent, since the name changes with
+     * the language of the page and the customer's details would then seem to have changed.
+     *
+     * @param  array{customer_business_name?: string, customer_tax_id?: string, customer_address?: array<string, string>}  $billing
+     * @return array{customer_business_name?: string, customer_tax_id?: string, customer_address?: array<string, string>}
+     */
+    private static function withStateName(array $billing): array
+    {
+        $country = $billing['customer_address']['country'] ?? '';
+        $state = $billing['customer_address']['state'] ?? '';
+
+        if (! isset($billing['customer_address']) || $state === '' || (preg_match('/\d/', $state) !== 1 && stripos($state, $country) !== 0)) {
+            return $billing;
+        }
+
+        $states = WC()->countries->get_states($country);
+        $name = is_array($states) && is_string($states[$state] ?? null) ? trim(html_entity_decode($states[$state], ENT_QUOTES, 'UTF-8')) : '';
+
+        if ($name !== '') {
+            $billing['customer_address']['state'] = mb_substr($name, 0, 120);
+        }
+
+        return $billing;
+    }
+
+    /**
+     * Create the order's invoice with its billing details, leaving out what VeliraPay will not take: the details it
+     * refused, then all of them if it refuses any again. They only go on the invoice and the receipt, so they never stop
+     * the payment, and the order notes what was left out.
+     *
+     * @param  array<string, mixed>  $params
+     * @param  array{customer_business_name?: string, customer_tax_id?: string, customer_address?: array<string, string>}  $billing
+     * @return array<string, mixed>
+     *
+     * @throws ApiException
+     */
+    private function createInvoiceWithBilling(WC_Order $order, Client $client, array $params, array $billing, string $replaced): array
+    {
+        $sent = $billing;
+
+        while (true) {
+            try {
+                return $this->createInvoice($order, $client, [...$params, ...$sent], $replaced);
+            } catch (ApiException $exception) {
+                if ($sent === [] || ! self::refusesOnlyBillingDetails($exception)) {
+                    throw $exception;
+                }
+
+                $refused = array_map(static fn (string $field): string => explode('.', $field)[0], array_keys($exception->errors));
+                $kept = $sent === $billing ? array_diff_key($sent, array_flip($refused)) : [];
+                // A refusal that names none of the details sent leaves no telling which to drop.
+                $kept = $kept === $sent ? [] : $kept;
+
+                $order->add_order_note(sprintf(
+                    /* translators: 1: the billing details left out, such as "VAT number, billing address", 2: what VeliraPay said about them */
+                    __('VeliraPay did not take some of the billing details, so the invoice was made without these (%1$s): %2$s', 'velirapay-for-woocommerce'),
+                    implode(', ', array_intersect_key(self::billingFieldNames(), array_diff_key($sent, $kept))),
+                    $exception->getMessage(),
+                ));
+
+                $sent = $kept;
+            }
+        }
+    }
+
+    /**
+     * Get what each billing detail is called in an order note, by its field.
+     *
+     * @return array<string, string>
+     */
+    private static function billingFieldNames(): array
+    {
+        return [
+            'customer_business_name' => __('company', 'velirapay-for-woocommerce'),
+            'customer_tax_id' => __('VAT number', 'velirapay-for-woocommerce'),
+            'customer_address' => __('billing address', 'velirapay-for-woocommerce'),
+        ];
     }
 
     /**

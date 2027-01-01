@@ -8,6 +8,7 @@ use Closure;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
+use VeliraPay\WooCommerce\Blocks\PaymentMethod;
 use VeliraPay\WooCommerce\Gateway;
 use VeliraPay\WooCommerce\Orders\StatusSync;
 use VeliraPay\WooCommerce\Orders\WooCommerceOrder;
@@ -536,6 +537,103 @@ final class GatewayTest extends TestCase
         $this->assertSame('ATU12345678', $body['customer_tax_id']);
     }
 
+    /**
+     * States as WooCommerce keeps them, and as the invoice gives them.
+     *
+     * @return iterable<string, array{string, string, string}>
+     */
+    public static function billingStates(): iterable
+    {
+        yield 'a code with a digit' => ['TR', 'TR34', 'İstanbul'];
+        yield 'a code starting with the country' => ['DE', 'DE-BE', 'Berlin'];
+        yield 'one in lower case, its name with an entity' => ['MA', 'maxyz', 'Côte d’Azur'];
+        yield 'a plain code' => ['US', 'CA', 'CA'];
+        yield 'a code WooCommerce does not know' => ['TR', 'TR99', 'TR99'];
+        yield 'a country WooCommerce keeps no states of' => ['FR', 'Zone 3', 'Zone 3'];
+    }
+
+    #[DataProvider('billingStates')]
+    public function test_a_state_kept_under_woocommerces_own_code_goes_by_its_name(string $country, string $state, string $sent): void
+    {
+        $GLOBALS['velirapay_test_states'] = [
+            'TR' => ['TR34' => 'İstanbul'],
+            'DE' => ['DE-BE' => 'Berlin'],
+            'MA' => ['maxyz' => 'Côte d&rsquo;Azur'],
+            'US' => ['CA' => 'California'],
+        ];
+        $order = new WC_Order(1042);
+        $order->set_billing_country($country);
+        $order->set_billing_state($state);
+
+        $this->assertSame(['state' => $sent, 'country' => $country], $this->createdInvoiceBody($order)['customer_address']);
+    }
+
+    /**
+     * WooCommerce names its states in the language of the page, which says nothing of who the invoice is made out to.
+     */
+    public function test_an_open_invoice_is_reused_when_the_state_is_named_in_another_language(): void
+    {
+        $GLOBALS['velirapay_test_states'] = ['DE' => ['DE-BY' => 'Bayern']];
+        $order = new WC_Order(1042);
+        $order->set_billing_country('DE');
+        $order->set_billing_state('DE-BY');
+        $this->createdInvoiceBody($order);
+        $GLOBALS['velirapay_test_states'] = ['DE' => ['DE-BY' => 'Bavaria']];
+        $this->route(['GET invoices/newinvoice34' => [200, self::invoiceJson('newinvoice34', 'open', '49.90')]]);
+
+        $this->assertSame(['result' => 'success', 'redirect' => 'https://velirapay.com/i/newinvoice34'], $this->gateway()->process_payment(1042));
+        $this->assertSame([['GET invoices/newinvoice34', null]], $this->sent);
+    }
+
+    /**
+     * What VeliraPay refuses in each request, the billing details the last one carries, and what the order says was left out.
+     *
+     * @return iterable<string, array{list<list<string>>, list<string>, list<string>}>
+     */
+    public static function refusedBillingDetails(): iterable
+    {
+        yield 'the VAT number' => [[['customer_tax_id']], ['customer_business_name', 'customer_address'], ['VAT number']];
+        yield 'the company' => [[['customer_business_name']], ['customer_tax_id', 'customer_address'], ['company']];
+        yield 'a part of the address' => [[['customer_address.postal_code']], ['customer_business_name', 'customer_tax_id'], ['billing address']];
+        yield 'the VAT number, then the address' => [[['customer_tax_id'], ['customer_address.state']], [], ['VAT number', 'company, billing address']];
+        yield 'every detail' => [[['customer_business_name', 'customer_tax_id', 'customer_address']], [], ['company, VAT number, billing address']];
+    }
+
+    /**
+     * @param  list<list<string>>  $refusals
+     * @param  list<string>  $kept
+     * @param  list<string>  $leftOut
+     */
+    #[DataProvider('refusedBillingDetails')]
+    public function test_only_the_billing_details_velirapay_refuses_are_left_out(array $refusals, array $kept, array $leftOut): void
+    {
+        $order = new WC_Order(1042);
+        $order->set_billing_company('Acme GmbH');
+        $order->set_billing_postcode('10115');
+        $order->set_billing_country('DE');
+        $order->update_meta_data('_billing_vat_number', 'DE12345');
+        $GLOBALS['velirapay_test_orders'] = [1042 => $order];
+        $sent = [];
+        $GLOBALS['velirapay_test_http'] = static function (string $url, array $args) use (&$sent, $refusals): array {
+            $refused = $refusals[count($sent)] ?? null;
+            $sent[] = self::sentRequest($args);
+
+            return $refused !== null
+                ? ['status' => 422, 'body' => (string) json_encode(['message' => 'Refused.', 'errors' => array_fill_keys($refused, ['Refused.'])])]
+                : ['status' => 201, 'body' => self::invoiceJson('newinvoice34', 'open', '49.90')];
+        };
+
+        $this->assertSame(['result' => 'success', 'redirect' => 'https://velirapay.com/i/newinvoice34'], $this->gateway()->process_payment(1042));
+        $this->assertCount(count($refusals) + 1, $sent);
+
+        $last = $sent[count($refusals)]['body'];
+        $this->assertSame($kept, array_values(array_intersect(['customer_business_name', 'customer_tax_id', 'customer_address'], array_keys($last))));
+        $this->assertSame(
+            array_map(static fn (string $fields): string => "VeliraPay did not take some of the billing details, so the invoice was made without these ({$fields}): Refused.", $leftOut),
+            array_slice(array_column(wc_get_order_notes(['order_id' => 1042]), 'content'), 0, -1),
+        );
+    }
+
     public function test_billing_details_velirapay_refuses_are_left_out_rather_than_failing_checkout(): void
     {
         $order = new WC_Order(1042);
@@ -556,10 +654,11 @@ final class GatewayTest extends TestCase
 
         $this->assertSame(['result' => 'success', 'redirect' => 'https://velirapay.com/i/newinvoice34'], $this->gateway()->process_payment(1042));
         $this->assertCount(2, $sent);
-        $this->assertArrayNotHasKey('customer_business_name', $sent[1]['body']);
+        $this->assertSame('Acme GmbH', $sent[1]['body']['customer_business_name'] ?? null);
+        $this->assertArrayNotHasKey('customer_tax_id', $sent[1]['body']);
         $this->assertArrayNotHasKey('customer_address', $sent[1]['body']);
         $this->assertNotSame($sent[0]['key'], $sent[1]['key']);
-        $this->assertContains('VeliraPay did not take the billing details, so the invoice was made without them: This is not a VAT number used in Germany.', array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
+        $this->assertContains('VeliraPay did not take some of the billing details, so the invoice was made without these (VAT number, billing address): This is not a VAT number used in Germany.', array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
     }
 
     public function test_the_first_request_for_an_orders_invoice_carries_its_first_attempts_key(): void
@@ -864,6 +963,44 @@ final class GatewayTest extends TestCase
         $this->assertSame([], $this->requests);
     }
 
+    /**
+     * Shipping or another item can lift the cart over the minimum once the page is open, which the script then follows.
+     */
+    public function test_the_block_checkout_loads_the_method_for_a_cart_still_below_the_minimum(): void
+    {
+        $this->answerAssets([['id' => 'BTC', 'accepted' => true, 'minimum_price' => '6.40']]);
+
+        $this->assertFalse($this->availableFor($this->gateway(), '5.00'));
+        $this->assertTrue((new PaymentMethod)->is_active());
+    }
+
+    public function test_the_block_checkout_leaves_out_a_gateway_that_can_take_no_payment(): void
+    {
+        $this->answerAssets([['id' => 'BTC', 'accepted' => false, 'minimum_price' => '0.50']]);
+        $this->assertFalse($this->availableFor($this->gateway(), '100.00'));
+        $this->assertFalse((new PaymentMethod)->is_active());
+
+        $this->answerAssets([['id' => 'BTC', 'accepted' => true, 'minimum_price' => '0.50']]);
+        $this->gateway()->enabled = 'no';
+        $this->assertFalse((new PaymentMethod)->is_active());
+
+        $this->gateway()->settings = [];
+        $this->assertFalse((new PaymentMethod)->is_active());
+
+        $this->gateway();
+        $GLOBALS['velirapay_test_currency'] = 'JPY';
+        $this->assertFalse((new PaymentMethod)->is_active());
+    }
+
+    public function test_the_block_checkout_does_not_ask_the_api_without_a_cart(): void
+    {
+        $this->answerAssets([]);
+        $this->gateway();
+
+        $this->assertTrue((new PaymentMethod)->is_active());
+        $this->assertSame([], $this->requests);
+    }
+
     public function test_an_unsupported_store_currency_is_not_offered(): void
     {
         $GLOBALS['velirapay_test_currency'] = 'JPY';
@@ -1026,6 +1163,7 @@ final class GatewayTest extends TestCase
             $GLOBALS['velirapay_test_home'],
             $GLOBALS['velirapay_test_settings_errors'],
             $GLOBALS['velirapay_test_filters'],
+            $GLOBALS['velirapay_test_states'],
         );
 
         parent::tearDown();

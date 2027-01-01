@@ -38,11 +38,12 @@ final class PaymentMethod extends AbstractPaymentMethodType
     }
 
     /**
-     * Determine if the gateway can be offered right now.
+     * Determine if the script is loaded: whenever the gateway can take a payment, even while the cart is too small for
+     * it, since the total can still grow on the page and the script follows it.
      */
     public function is_active(): bool
     {
-        return Plugin::gateway()->is_available();
+        return Plugin::gateway()->canTakePayments();
     }
 
     /**

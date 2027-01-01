@@ -2,6 +2,16 @@
 
 All notable changes to this plugin are documented here. It follows [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- Cancelling, trashing or deleting an unpaid order voids its VeliraPay invoice also when the order was last tried with another payment method, rather than leaving the invoice payable.
+- An order paid with another payment method has its VeliraPay invoice voided from WP-Cron, so the customer cannot pay it a second time. One VeliraPay itself was paid for keeps its invoice, and a payment already on its way to the invoice is noted on the order.
+- On the block checkout, VeliraPay appears once shipping or another item lifts the cart over the smallest total payable, rather than staying away until the page is reloaded.
+- A billing state WooCommerce keeps under a code of its own, such as `TR34`, goes on the invoice by its name. Plain codes such as `CA` are sent as before.
+- Only the billing details VeliraPay refuses are left out of the invoice, rather than the company, address and VAT number together, and the order note names them. If it refuses any of the rest as well, the invoice is made without all of them.
+- The suggested privacy policy, the "External services" section and the README say that the billing company, billing address and VAT number are sent to VeliraPay, as they have been since 0.4.11. Copy the text under Settings → Privacy into your policy again.
+- The documentation says that settings and order data stay when the plugin is deleted, and to revoke the API key and remove the webhook endpoint then.
+
 ## 0.4.15 - 2026-12-23
 
 - An order cancelled and then opened again by the merchant is no longer cancelled a second time by the next check or a late `invoice.voided`: a void is applied to its order once.

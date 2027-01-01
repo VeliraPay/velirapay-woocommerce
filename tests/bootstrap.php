@@ -93,6 +93,18 @@ if (! class_exists('WC_Cart')) {
     }
 }
 
+// WooCommerce's base class of the block checkout's payment methods.
+if (! class_exists('Automattic\WooCommerce\Blocks\Payments\Integrations\AbstractPaymentMethodType')) {
+    abstract class VeliraPayTestPaymentMethodType
+    {
+        protected $name = '';
+
+        protected $settings = [];
+    }
+
+    class_alias(VeliraPayTestPaymentMethodType::class, 'Automattic\WooCommerce\Blocks\Payments\Integrations\AbstractPaymentMethodType');
+}
+
 if (! class_exists('WC_Order')) {
     class WC_Order
     {
@@ -215,6 +227,11 @@ if (! class_exists('WC_Order')) {
         public function get_billing_postcode(): string
         {
             return $this->billing['postcode'] ?? '';
+        }
+
+        public function set_billing_state(string $value): void
+        {
+            $this->billing['state'] = $value;
         }
 
         public function get_billing_state(): string
@@ -396,6 +413,11 @@ if (! class_exists('WC_Order')) {
             return count($this->notes);
         }
     }
+}
+
+function wc_get_is_paid_statuses(): array
+{
+    return ['processing', 'completed'];
 }
 
 function wc_get_order(int $id): WC_Order|false
@@ -596,6 +618,21 @@ function wc_get_orders(array $args): array
 }
 
 /**
+ * Keep each callback by its hook, for a test that fires the hooks the plugin registers.
+ */
+function add_action(string $hook, callable $callback, int $priority = 10, int $acceptedArgs = 1): bool
+{
+    $GLOBALS['velirapay_test_hooks'][$hook][] = [$callback, $acceptedArgs];
+
+    return true;
+}
+
+function add_filter(string $hook, callable $callback, int $priority = 10, int $acceptedArgs = 1): bool
+{
+    return add_action($hook, $callback, $priority, $acceptedArgs);
+}
+
+/**
  * Pass a value through the filter a test set under $GLOBALS['velirapay_test_filters'][$hook], or leave it as it is.
  */
 function apply_filters(string $hook, mixed $value, mixed ...$args): mixed
@@ -611,9 +648,20 @@ function WC(): object
     {
         public ?WC_Cart $cart;
 
+        public object $countries;
+
         public function __construct()
         {
             $this->cart = $GLOBALS['velirapay_test_cart'] ?? null;
+
+            // As WooCommerce does, it answers false for a country it keeps no states of.
+            $this->countries = new class
+            {
+                public function get_states(string $country): array|false
+                {
+                    return $GLOBALS['velirapay_test_states'][$country] ?? false;
+                }
+            };
         }
 
         public function payment_gateways(): object

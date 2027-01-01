@@ -31,10 +31,10 @@ Refunds are not automated. Crypto cannot be pulled back: send the coins from you
 
 This plugin connects to VeliraPay's API, https://api.velirapay.com, the crypto payment processor it adds to the store, to take payments:
 
-* When a customer pays an order, it creates a VeliraPay invoice for it, sending the available billing name and billing or account email, the order total and currency, a memo with the order number and the store's name, and the addresses of the order's order-received and payment pages, for the hosted page to send the customer back to.
+* When a customer pays an order, it creates a VeliraPay invoice for it, sending the available billing name, billing or account email, billing company, billing address and VAT number, the order total and currency, a memo with the order number and the store's name, and the addresses of the order's order-received and payment pages, for the hosted page to send the customer back to.
 * On the store's pages and the block checkout, while a customer has something in the cart or pays for an existing order, it reads which coins the store's VeliraPay account takes in the store currency, at most once every ten minutes, sending nothing about the customer or the cart.
 * It reads the order's invoice when the customer opens the order-received page, when you choose "Check VeliraPay status", every hour for orders waiting for payment, and before WooCommerce's "Hold stock" timer cancels an order.
-* It voids the order's invoice when the order is cancelled, trashed or deleted.
+* It voids the order's invoice when the order is cancelled, trashed, deleted or paid with another payment method.
 * When VeliraPay's answer to a request for an invoice never arrived, it sends that request again, or looks its invoice up among the account's invoices by the customer's email or name, when the customer tries again, when the order is cancelled or trashed, and in the hourly check.
 * When you save an API key, it reads the account and its invoices to check the key.
 
@@ -69,7 +69,7 @@ Every coin your VeliraPay account takes, which needs a payout address for its ne
 
 = Does the invoice carry the customer's billing address and VAT number? =
 
-Yes. The order's billing company, address and VAT number go on the VeliraPay invoice and are printed under "Billed to" on it and on the customer's receipt. The VAT number is read from the order meta the common VAT plugins use (`_billing_vat_number`, `_vat_number`, `vat_number`, `_billing_vat_id`); a store that keeps it elsewhere can give it with the `velirapay_customer_tax_id` filter, which receives the value found and the order. VeliraPay checks a European VAT number against its country's format; if it refuses the billing details, the invoice is made without them and the order keeps a note, so the payment still goes ahead. VeliraPay does not add VAT to the price: the order total is what the customer pays.
+Yes. The order's billing company, address and VAT number go on the VeliraPay invoice and are printed under "Billed to" on it and on the customer's receipt. The VAT number is read from the order meta the common VAT plugins use (`_billing_vat_number`, `_vat_number`, `vat_number`, `_billing_vat_id`); a store that keeps it elsewhere can give it with the `velirapay_customer_tax_id` filter, which receives the value found and the order. VeliraPay checks a European VAT number against its country's format; if it refuses one of the billing details, the invoice is made without it and the order keeps a note of what was left out, so the payment still goes ahead. VeliraPay does not add VAT to the price: the order total is what the customer pays.
 
 = What happens to the order while the customer pays? =
 
@@ -102,6 +102,10 @@ The invoice itself is not emailed: the customer is sent straight to its page. In
 = How is the plugin updated? =
 
 From WordPress.org: WordPress offers each new version on its Plugins and Updates screens, like any other plugin's.
+
+= What happens to my settings when I delete the plugin? =
+
+They stay. Deleting the plugin keeps its settings, the API keys and webhook secrets included, and what it stored on orders, so you can install it again without setting it up anew. If you stop using it for good, revoke its API key under Developers → API keys and remove its endpoint under Developers → Webhooks in the VeliraPay dashboard, in each mode you set up.
 
 = How are refunds handled? =
 

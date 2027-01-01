@@ -528,13 +528,157 @@ final class PluginTest extends TestCase
         $this->assertSame(['The VeliraPay invoice was voided; it can no longer be paid.'], array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
     }
 
+    /**
+     * The invoice page offers a way back to pay with another method, and its invoice stays payable when that fails.
+     */
+    public function test_cancelling_an_order_last_tried_with_another_payment_method_voids_its_invoice(): void
+    {
+        $order = $this->pendingOrder();
+        $order->set_payment_method('stripe');
+        $order->set_status('cancelled');
+        $this->route(['POST invoices/invoice1042/void' => [200, '{"data":{"id":"invoice1042","status":"void"}}']]);
+
+        Plugin::voidInvoiceOfCancelledOrder(1042, $order);
+
+        $this->assertSame(['POST invoices/invoice1042/void'], $this->sent);
+        $this->assertSame(['The VeliraPay invoice was voided; it can no longer be paid.'], array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
+    }
+
+    public function test_cancelling_an_order_moved_to_another_payment_method_whose_invoice_was_paid_leaves_it_cancelled_with_a_note(): void
+    {
+        $order = $this->pendingOrder();
+        $order->set_payment_method('stripe');
+        $order->set_status('cancelled');
+        $this->route([
+            'POST invoices/invoice1042/void' => [409, '{"message":"This invoice was already paid."}'],
+            'GET invoices/invoice1042' => [200, '{"data":{"id":"invoice1042","status":"paid","amount":"49.90","currency":"EUR","charges":[{"id":"charge1042","status":"paid","accepted_at":null}]}}'],
+        ]);
+
+        Plugin::voidInvoiceOfCancelledOrder(1042, $order);
+
+        $this->assertSame('cancelled', $order->get_status());
+        $this->assertSame(['VeliraPay invoice invoice1042 was paid but is no longer the invoice for this order. Check the payment in the VeliraPay dashboard.'], array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
+        $this->assertSame([], $GLOBALS['velirapay_test_events'] ?? []);
+    }
+
+    /**
+     * WooCommerce reports a payment by card both as a completed payment and as a new status, in the customer's checkout.
+     */
+    public function test_an_order_paid_with_another_payment_method_voids_its_invoice_once_from_wp_cron(): void
+    {
+        $order = $this->pendingOrder();
+        $order->update_meta_data(WooCommerceOrder::INVOICE_MODE_META, 'live');
+        $order->set_payment_method('stripe');
+        $this->route(['POST invoices/invoice1042/void' => [200, '{"data":{"id":"invoice1042","status":"void"}}']]);
+        Plugin::init();
+
+        $order->payment_complete('ch_example');
+        $this->fire('woocommerce_order_status_changed', 1042, 'pending', 'processing', $order);
+        $this->fire('woocommerce_payment_complete', 1042, 'ch_example');
+
+        $this->assertSame([], $this->sent);
+        $this->assertSame([[Plugin::VOID_HOOK, [1042, 'invoice1042', 1, 'live']]], $this->scheduled());
+
+        $this->fire(Plugin::VOID_HOOK, 1042, 'invoice1042', 1, 'live');
+
+        $this->assertSame(['POST invoices/invoice1042/void'], $this->sent);
+        $this->assertSame('processing', $order->get_status());
+        $this->assertSame(['The VeliraPay invoice was voided; it can no longer be paid.'], array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
+
+        unset($GLOBALS['velirapay_test_events']);
+        $order->set_status('completed');
+        $this->fire('woocommerce_order_status_changed', 1042, 'processing', 'completed', $order);
+        $this->fire('woocommerce_payment_complete', 1042, 'ch_example');
+
+        $this->assertSame([], $this->scheduled());
+    }
+
+    public function test_an_order_marked_paid_by_hand_with_another_payment_method_voids_its_invoice(): void
+    {
+        $order = $this->pendingOrder();
+        $order->set_payment_method('bacs');
+        $order->set_status('on-hold');
+        Plugin::voidInvoiceOnPaidStatus(1042, 'pending', 'on-hold', $order);
+
+        $this->assertSame([], $this->scheduled());
+
+        $order->set_status('completed');
+        Plugin::voidInvoiceOnPaidStatus(1042, 'on-hold', 'completed', $order);
+
+        $this->assertSame([[Plugin::VOID_HOOK, [1042, 'invoice1042', 1]]], $this->scheduled());
+    }
+
+    /**
+     * Payments an order can have got from VeliraPay: its method when it was paid, and the event remembered on it.
+     *
+     * @return iterable<string, array{string, string|null}>
+     */
+    public static function velirapayPayments(): iterable
+    {
+        yield 'paid, or a held one moved on by the merchant' => ['velirapay', null];
+        yield 'paid, then moved to another method' => ['cod', 'paid:charge1042'];
+        yield 'accepted, then moved to another method' => ['cod', 'accepted:charge1042'];
+        yield 'held for its amount, then moved to another method' => ['cod', 'amount-mismatch:invoice1042'];
+        yield 'noted on a custom status, then moved to another method' => ['cod', 'left-alone:invoice1042'];
+    }
+
+    #[DataProvider('velirapayPayments')]
+    public function test_an_order_velirapay_was_paid_for_never_has_its_invoice_voided(string $method, ?string $event): void
+    {
+        $order = $this->pendingOrder();
+        $order->payment_complete('charge1042');
+        $order->set_payment_method($method);
+
+        if ($event !== null) {
+            $order->update_meta_data(WooCommerceOrder::EVENTS_META, [$event]);
+        }
+
+        $this->route([]);
+
+        Plugin::voidInvoiceOnPaidStatus(1042, 'on-hold', 'processing', $order);
+        Plugin::voidInvoiceOfOrderPaidAnotherWay(1042);
+        Plugin::retryVoid(1042, 'invoice1042', 1);
+
+        $this->assertSame([], $this->scheduled());
+        $this->assertSame([], $this->sent);
+    }
+
+    public function test_a_void_scheduled_for_a_paid_order_is_dropped_once_the_order_waits_for_payment_again(): void
+    {
+        $order = $this->pendingOrder();
+        $order->set_payment_method('stripe');
+        $order->payment_complete('ch_example');
+        $order->set_status('pending');
+        $this->route([]);
+
+        Plugin::retryVoid(1042, 'invoice1042', 1);
+
+        $this->assertSame([], $this->sent);
+    }
+
+    public function test_the_invoice_of_an_order_paid_another_way_with_a_payment_on_its_way_is_noted(): void
+    {
+        $order = $this->pendingOrder();
+        $order->set_payment_method('stripe');
+        $order->payment_complete('ch_example');
+        $this->route([
+            'POST invoices/invoice1042/void' => [409, '{"message":"A payment is on its way."}'],
+            'GET invoices/invoice1042' => [200, '{"data":{"id":"invoice1042","status":"open","charges":[{"id":"charge1042","status":"underpaid"}]}}'],
+        ]);
+
+        Plugin::retryVoid(1042, 'invoice1042', 1);
+
+        $this->assertSame('processing', $order->get_status());
+        $this->assertSame(['VeliraPay invoice invoice1042 could not be voided: a short payment, or one still confirming, keeps it payable. Check it in the VeliraPay dashboard, where a short payment has to be accepted before it can be refunded.'], array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
+    }
+
     public function test_the_privacy_policy_guide_says_what_is_sent_to_velirapay(): void
     {
         Plugin::addPrivacyPolicyContent();
 
         $this->assertSame([[
             'VeliraPay for WooCommerce',
-            '<p>When a customer pays with crypto, this store sends VeliraPay (velirapay.com), its crypto payment processor, the available customer details (billing name and billing or account email), the order total and currency, and the order number, to create an invoice the customer then pays on VeliraPay&#039;s hosted page.</p>'
+            '<p>When a customer pays with crypto, this store sends VeliraPay (velirapay.com), its crypto payment processor, the available customer details (billing name, billing or account email, billing company, billing address and VAT number), the order total and currency, and the order number, to create an invoice the customer then pays on VeliraPay&#039;s hosted page.</p>'
             .'<p>In live mode, when a customer email address is available, VeliraPay sends the customer, on the store&#039;s behalf, a receipt when the payment confirms, a notice when it falls short, and a notice of each refund recorded.</p>'
             .'<p>VeliraPay&#039;s privacy policy: https://velirapay.com/privacy</p>',
         ]], $GLOBALS['velirapay_test_privacy'] ?? null);
@@ -725,6 +869,18 @@ final class PluginTest extends TestCase
         $this->assertSame(['The VeliraPay invoice was voided; it can no longer be paid.'], array_column(wc_get_order_notes(['order_id' => 1042]), 'content'));
     }
 
+    #[DataProvider('unpaidStatuses')]
+    public function test_trashing_an_unpaid_order_last_tried_with_another_payment_method_voids_its_invoice(string $status): void
+    {
+        $order = $this->pendingOrder();
+        $order->set_payment_method('cod');
+        $order->set_status($status);
+
+        Plugin::voidInvoiceOfRemovedOrder(1042, $order);
+
+        $this->assertSame([[Plugin::VOID_HOOK, [1042, 'invoice1042', 1]]], $this->scheduled());
+    }
+
     public function test_deleting_an_unpaid_order_voids_its_invoice_once_it_is_gone(): void
     {
         $order = $this->pendingOrder();
@@ -744,12 +900,9 @@ final class PluginTest extends TestCase
         $paid->set_status('processing');
         $cancelled = $this->pendingOrder(1043);
         $cancelled->set_status('cancelled');
-        $other = $this->pendingOrder(1044);
-        $other->set_payment_method('cod');
 
         Plugin::voidInvoiceOfRemovedOrder(1042, $paid);
         Plugin::voidInvoiceOfRemovedOrder(1043, $cancelled);
-        Plugin::voidInvoiceOfRemovedOrder(1044, $other);
         Plugin::voidInvoiceOfTrashedPost(999);
 
         $this->assertSame([], $GLOBALS['velirapay_test_events'] ?? []);
@@ -771,6 +924,32 @@ final class PluginTest extends TestCase
         $GLOBALS['velirapay_test_gateway'] = $gateway;
 
         return $order;
+    }
+
+    /**
+     * Run what the plugin registered for a hook, each callback with as many arguments as it takes.
+     */
+    private function fire(string $hook, mixed ...$args): void
+    {
+        $hooks = is_array($GLOBALS['velirapay_test_hooks'] ?? null) ? $GLOBALS['velirapay_test_hooks'] : [];
+        $this->assertIsArray($hooks[$hook] ?? null, "Nothing is registered for {$hook}.");
+
+        foreach ($hooks[$hook] as $registered) {
+            $this->assertTrue(is_array($registered) && is_callable($registered[0] ?? null) && is_int($registered[1] ?? null));
+            $registered[0](...array_slice($args, 0, $registered[1]));
+        }
+    }
+
+    /**
+     * Get the hook and arguments of each event scheduled.
+     *
+     * @return list<array{mixed, mixed}>
+     */
+    private function scheduled(): array
+    {
+        $events = is_array($GLOBALS['velirapay_test_events'] ?? null) ? $GLOBALS['velirapay_test_events'] : [];
+
+        return array_values(array_map(static fn (mixed $event): array => is_array($event) ? [$event[1] ?? null, $event[2] ?? null] : [null, null], $events));
     }
 
     /**
@@ -826,6 +1005,7 @@ final class PluginTest extends TestCase
             $GLOBALS['velirapay_test_options'],
             $GLOBALS['velirapay_test_schedule'],
             $GLOBALS['velirapay_test_events'],
+            $GLOBALS['velirapay_test_hooks'],
             $GLOBALS['velirapay_test_transients'],
             $GLOBALS['velirapay_test_logs'],
             $GLOBALS['velirapay_test_currency'],
